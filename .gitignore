@@ -3,3 +3,5 @@
 __pycache__/
 .env
 service-account-key.json
+# Provisioned test unit credentials (raw API key + pairing code)
+test_device.json

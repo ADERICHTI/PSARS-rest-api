@@ -13,3 +13,4 @@ test.py
 provision_device.py
 PSARS_ReactNative_Client_Guide.txt
 .git/
+test_device.json

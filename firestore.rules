@@ -8,23 +8,35 @@ service cloud.firestore {
     }
 
     // True only once an emergency contact record exists whose document ID
-    // is this user's own uid. Contacts added while they already had an
-    // account are keyed this way immediately (contactsService.addContact);
-    // contacts added before they had an account are re-keyed to their uid
-    // by the backfillContactOnSignup Cloud Function the moment they sign up.
+    // is this user's own uid. Linking is by *verified email* and done only
+    // by Cloud Functions: linkContactByEmail keys the record by uid when the
+    // contact already has a verified account; otherwise
+    // backfillContactsOnVerify re-keys it once they sign up and verify.
+    //
+    // It also honours the owner's per-contact "View live location" switch
+    // (permissions.viewLocation, default on): with it off, the contact is
+    // still alerted (dispatchPanicAlerts) but can't open the live map,
+    // location history or alert history.
+    function contactPath(deviceId) {
+      return /databases/$(database)/documents/devices/$(deviceId)/emergency_contacts/$(request.auth.uid);
+    }
     function isLinkedContact(deviceId) {
-      return exists(/databases/$(database)/documents/devices/$(deviceId)/emergency_contacts/$(request.auth.uid));
+      return exists(contactPath(deviceId))
+        && get(contactPath(deviceId)).data.get('permissions', {}).get('viewLocation', true) != false;
     }
 
     match /devices/{deviceId} {
-      // Claim: only when the device has no owner yet (doc doesn't exist), and only
-      // as yourself. First write to a given deviceId wins; a racing second claim
-      // arrives as an update (doc now exists) and fails the owner check below.
-      allow create: if request.auth != null
-        && request.resource.data.owner_user_id == request.auth.uid;
+      // Devices are created only by provision_device.py (Admin SDK) at
+      // manufacture, and claimed only through the claimDevice Cloud Function,
+      // which checks the pairing code from the sealed packaging card. So no
+      // client can create a device or make itself the owner.
+      allow create: if false;
 
-      // Only the owner can modify their own device (e.g. emergency_contacts list).
-      allow update: if request.auth != null && isOwner(deviceId);
+      // The owner may update their own device (nickname, app_panic, ...) but
+      // never change who owns it.
+      allow update: if request.auth != null
+        && isOwner(deviceId)
+        && request.resource.data.owner_user_id == resource.data.owner_user_id;
 
       // The owner can always read their device. A linked emergency contact can
       // read it too, so their app can show the same live map during/after a
@@ -52,6 +64,24 @@ service cloud.firestore {
           && (isOwner(deviceId) || isLinkedContact(deviceId));
         allow write: if false;
       }
+
+      // One record per panic (started/resolved, source, who was notified),
+      // written only by the dispatchPanicAlerts Cloud Function.
+      match /alerts/{alertId} {
+        allow read: if request.auth != null
+          && (isOwner(deviceId) || isLinkedContact(deviceId));
+        allow write: if false;
+      }
+    }
+
+    // Collection-group queries ("which devices am I a contact on?" -
+    // collectionGroup('emergency_contacts').where('user_id', '==', uid))
+    // are only evaluated against rules with a {path=**} wildcard; the nested
+    // emergency_contacts match above never applies to them, so without this
+    // that query is always denied. Scoped to records naming the caller, and
+    // the query must filter on user_id for Firestore to accept it.
+    match /{path=**}/emergency_contacts/{contactId} {
+      allow read: if request.auth != null && resource.data.user_id == request.auth.uid;
     }
 
     match /users/{userId} {

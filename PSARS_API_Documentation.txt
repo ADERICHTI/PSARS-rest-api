@@ -79,6 +79,12 @@ SECTION 1: BACKEND - PROPERTIES, FEATURES & ENDPOINTS
     422   Body failed schema validation (wrong type, missing required field).
     500   Unexpected server-side failure.
 
+  ALERTS ARE NO LONGER SENT FROM THIS ENDPOINT. It only records the ping
+  (steps 1-3 below). The dispatchPanicAlerts Cloud Function reacts to the
+  latest_location write and alerts contacts once when a panic starts and
+  once when it ends - previously this endpoint sent push + SMS to every
+  contact on EVERY panic ping, i.e. an SMS every heartbeat during a panic.
+
   WHAT HAPPENS INTERNALLY, IN ORDER
     1. Hash the provided key and compare it (constant-time) against the
        stored hash for device_id. Anything else stops here before any
@@ -107,27 +113,53 @@ SECTION 1: BACKEND - PROPERTIES, FEATURES & ENDPOINTS
 
   devices/{device_id}/emergency_contacts/{contactId}
     name            display name
-    phone_number    E.164 format, e.g. 2348012345678
-    user_id         set only if the contact has a PSARS account
-    fcm_token       set only if they have an account and notification
-                    permission
-    Document ID equals the contact's own uid whenever they have an account -
+    phone_number    SMS destination, digits only with country code, no "+"
+                    (e.g. 2348012345678). Never used to link accounts.
+    email           lowercased; links the contact to their PSARS account,
+                    but only once that account's email is verified
+    user_id         set only if linked to a verified PSARS account
+    fcm_token       set only if linked and they allowed notifications
+    Document ID equals the contact's own uid whenever they're linked -
     that's what lets Firestore rules grant them read access to the device.
+    Written by the linkContactByEmail Cloud Function (the app can't look
+    other accounts up itself); the owner may still delete records directly.
+
+  devices/{device_id}/alerts/{id}
+    type, status (active|resolved), source (device|app), latitude,
+    longitude, started_at, resolved_at, notified {contacts, push, sms,
+    skipped}. Written only by dispatchPanicAlerts; readable by the owner
+    and linked contacts.
 
   devices/{device_id}/secrets/auth
-    api_key_hash    SHA-256 hash of the device's key - never the raw value
+    api_key_hash       SHA-256 hash of the device's key - never the raw value
+    pairing_code_hash  SHA-256 hash of the pairing code on the packaging card
     No firestore.rules match covers this path - default-deny. Reachable
     only from this backend via the admin SDK.
 
   users/{user_id}
-    full_name, phone_number   profile fields
+    full_name, email          profile fields (phone_number optional)
     fcm_token                 kept current by the client; a Cloud Function
                                propagates changes outward to contact records
     device_id                 the one device this account owns, if any
 
+  PROVISIONING & PAIRING
+  provision_device.py creates each unit at manufacture: a random device_id
+  (e.g. 6etg32-66r25b), a pairing code (e.g. g8g87-eg7-2fyfr5) and an API
+  key. devices/{device_id} is created unowned; only hashes go to
+  secrets/auth. The API key is flashed into the unit's encrypted storage;
+  the card sealed in the box carries a QR code of "device_id:pairing_code"
+  plus the same text. --reissue-pairing replaces a lost card's code;
+  --save-test-device writes a unit's credentials to test_device.json
+  (gitignored) for the test.py device simulator.
+
+  The app pairs through the claimDevice Cloud Function only: it checks the
+  unit is provisioned, the pairing code matches, nobody else owns it, and
+  it pinged within the last 15 minutes (so it's switched on and with the
+  person), then sets owner_user_id and users/{uid}.device_id.
+
   FIRESTORE RULES, IN ONE PARAGRAPH
-  A device can be claimed (created) by anyone, exactly once - the first
-  write wins and every later claim attempt on that same ID is rejected.
+  No client can create a device or change its owner - devices come from
+  provisioning and owners from claimDevice.
   Only the owner can write to a device. Both the owner and any emergency
   contact linked to it (their own uid as a contact document's ID) can read
   it and its location history - no one else can. Contact records themselves
@@ -138,10 +170,44 @@ SECTION 1: BACKEND - PROPERTIES, FEATURES & ENDPOINTS
                                Propagates the new token to every contact
                                record referencing that user, across every
                                device.
-    backfillContactOnSignup    Trigger: a new user signs up.
-                               Matches their phone number against existing
-                               SMS-only contact records, upgrades and
-                               re-keys them to the new account automatically.
+    linkContactByEmail         Callable, from the device owner's app.
+                               Adds or edits a contact on the caller's own
+                               device. If the email belongs to an account
+                               whose email is verified, the record is keyed
+                               by that uid with user_id + fcm_token set;
+                               otherwise it's stored SMS-only.
+    dispatchPanicAlerts        Trigger: any devices/{id} update. The one
+                               place alerts are sent from. Acts only when a
+                               panic starts (latest_location.panic from the
+                               hardware, or app_panic.active from the app)
+                               or ends: push + SMS to each contact once, a
+                               "marked safe" message at the end, skipping
+                               contacts whose receiveAlerts is off. Records
+                               each panic in devices/{id}/alerts. Termii key:
+                               Secret Manager secret TERMII_API_KEY. SMS
+                               sender name: TERMII_SENDER_ID in
+                               Cloud-functions/.env - must be a sender ID
+                               approved on the Termii workspace (currently
+                               "Termii", which is rejected with
+                               SENDER_ID_NOT_APPROVED).
+    releaseDevice              Callable. Removes the caller's device: owner
+                               cleared, its emergency_contacts, alerts and
+                               locations deleted, users.device_id cleared.
+                               The unit can be paired again with its card.
+    claimDevice                Callable, from the app's pairing screen.
+                               Verifies the packaging card's
+                               "device_id:pairing_code" and makes the caller
+                               the owner (see PROVISIONING & PAIRING).
+    backfillContactsOnVerify   Callable, from the contact's own app once
+                               their email is verified (the ID token's
+                               email_verified claim is checked). Links and
+                               re-keys every SMS-only record added with that
+                               email. Idempotent.
+
+  WHY EMAIL, NOT PHONE NUMBER: the old backfillContactOnSignup linked on
+  an unverified phone number, so anyone signing up with someone else's
+  number was linked as them and could watch that device's live location.
+  Linking now requires a verified email; phone numbers only receive SMS.
 
 --------------------------------------------------------------------------------
 1.4 SECURITY ARCHITECTURE - WHAT'S ACTUALLY IN PLACE
@@ -272,10 +338,8 @@ team owns.
      A complete reference - screens, services, navigation, dependencies -
      already exists for this app: PSARS_ReactNative_Client_Guide.txt.
 
-  2. Normalize phone numbers to E.164.
-     Contact matching is a plain string comparison against
-     users/{uid}.phone_number - any formatting inconsistency silently
-     breaks the auto-link behavior described below.
+  2. Normalize phone numbers to digits only with country code.
+     phone_number goes straight to Termii - no "+", spaces or dashes.
 
   3. Treat device claiming as first-come, permanent.
      Claiming a device is a Firestore create that only succeeds if nobody
@@ -283,12 +347,11 @@ team owns.
      permission-denied here means "already connected to another account,"
      not a generic error.
 
-  4. Look up accounts when adding a contact.
-     If the phone number being added already belongs to a PSARS account,
-     denormalize its user_id and fcm_token into the contact record
-     immediately, keyed by that account's own uid. Otherwise store just
-     name + phone - a Cloud Function upgrades it automatically the moment
-     that number signs up.
+  4. Add and edit contacts through linkContactByEmail.
+     Name, phone number and email are all required. The function does the
+     account lookup and keying; the app only shows "App + SMS" (user_id
+     set) or "SMS only". Require email verification at sign-up, and call
+     backfillContactsOnVerify once verified (after getIdToken(true)).
 
   5. Keep fcm_token current, nothing else.
      The app's only job is to write a fresh token to its own
