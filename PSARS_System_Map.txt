@@ -1,0 +1,142 @@
+================================================================================
+PSARS SYSTEM MAP
+How the device, backend, database, Cloud Functions, companion apps and
+contacts' phones connect.   [live] = working today   [planned] = not built yet
+================================================================================
+
+
+1. THE BIG PICTURE
+--------------------------------------------------------------------------------
+
+ +------------------+
+ |  PSARS DEVICE    |  ESP32 + SIM800L, worn by the user
+ |  (device_id +    |
+ |   API key)       |
+ +------------------+
+        |
+        |  HTTPS POST /api/v1/telemetry  (every 30-60 s; 10-15 s in panic)
+        |  Bearer <device key> + { device_id, lat, lng, panic, battery }
+        v
+ +------------------+
+ |  BACKEND API     |  Cloud Run (FastAPI), europe-west1
+ |  psars-api       |  - checks the device key (hash, constant-time)
+ +------------------+  - saves the ping
+        |       ^
+        |       |  reply: { status, panic_triggered }   <-- only way back
+        |       |                                            to the device
+        v       |
+ +------------------+
+ |  DATABASE        |  Firestore (psars-26)
+ |  devices/{id}    |  latest_location, last_seen, owner, contacts, alerts
+ |  users/{uid}     |  profile, push token, device_id
+ +------------------+
+        |
+        |  every change to devices/{id} triggers...
+        v
+ +------------------+
+ |  CLOUD FUNCTIONS |  europe-west1 (Node.js 20)
+ |  dispatchPanic-  |  - sends alerts ONCE when a panic starts / ends
+ |  Alerts + others |
+ +------------------+
+        |                                   |
+        | push (FCM)                        | SMS (Termii)
+        v                                   v
+ +------------------+              +------------------+
+ |  COMPANION APPS  |              |  CONTACTS'       |
+ |  owner + contacts|              |  PHONES (any)    |
+ |  who have PSARS  |              |  no app needed   |
+ +------------------+              +------------------+
+
+
+2. EACH CONNECTION
+--------------------------------------------------------------------------------
+
+ DEVICE  --> BACKEND API                                              [live]
+   HTTPS only. Each unit has its own key; only its hash is stored.
+   Wrong key -> 401, nothing written.
+
+ BACKEND API  --> DEVICE                                              [live]
+   Only as the reply to the device's own request. The device never
+   listens for incoming messages, so no one can push commands to it.
+   Commands in the reply (alert status, "stand down")             [planned]
+
+ BACKEND API  --> DATABASE                                            [live]
+   Writes devices/{id}.latest_location, last_seen, and one record per
+   ping in devices/{id}/locations (the route history).
+
+ DATABASE  --> CLOUD FUNCTIONS                                        [live]
+   dispatchPanicAlerts runs on every device update and acts only when
+   the panic state changes (start or end).
+
+ CLOUD FUNCTIONS  --> COMPANION APPS (push)                           [live]
+   High-priority push to the owner's linked contacts who have the app,
+   even when the phone is locked. Tapping opens the live map.
+
+ CLOUD FUNCTIONS  --> CONTACTS' PHONES (SMS)              [built, blocked]
+   SMS with a Google Maps link to every contact's phone number.
+   Waiting for Termii to approve the PSARS sender ID.
+
+ CLOUD FUNCTIONS  --> CONTACTS' PHONES (voice call)               [planned]
+
+ COMPANION APP  <-->  DATABASE                                        [live]
+   Reads live location, route and alerts (owner + linked contacts only,
+   enforced by firestore.rules). Owner writes only nickname and in-app
+   panic.
+
+ COMPANION APP  --> CLOUD FUNCTIONS (callable)
+   claimDevice              pair a device with the box card        [live]
+   releaseDevice            remove a device                        [live]
+   linkContactByEmail       add / edit a contact                   [live]
+   backfillContactsOnVerify link contact records after sign-up     [live]
+   acknowledgePanic         contact taps "I'm responding"      [planned]
+   resolvePanic             owner/contact ends an alert        [planned]
+
+ CLOUD FUNCTIONS  (scheduled)
+   watchSilentPanics        warns contacts if a panicking
+                            device goes silent                 [planned]
+
+ DEVICE  --> PRIMARY CONTACT'S PHONE (SMS fallback)               [planned]
+   Only if the backend can't be reached during a panic. One number,
+   coordinates only. Not the main alert route.
+
+
+3. A PANIC, STEP BY STEP
+--------------------------------------------------------------------------------
+
+  Wearer presses panic
+        |
+        v
+  Device --POST panic=true--> Backend API --200--> Device
+                                   |
+                                   v
+                              Database (panic on)
+                                   |
+                                   v
+                          dispatchPanicAlerts
+                           |               |
+                    push (FCM)        SMS (Termii)
+                           |               |
+                           v               v
+                   Contacts' apps     Contacts' phones
+                   (live map)         (map link)
+        |
+        |  device keeps pinging every 10-15 s with panic=true
+        |  -> live map keeps updating, no repeat alerts
+        v
+  Panic ends (device cancel, or resolve in the app)
+        |
+        v
+  dispatchPanicAlerts --> "marked safe" to every contact
+
+
+4. WHO CAN SEE WHAT
+--------------------------------------------------------------------------------
+
+  Owner             their device, location, route, contacts, alerts
+  Linked contact    that device's live location + alerts
+                    (if the owner allows "View live location")
+  SMS-only contact  only the SMS messages
+  Device            nothing - it holds only its own ID and key
+  Everyone else     nothing
+
+================================================================================

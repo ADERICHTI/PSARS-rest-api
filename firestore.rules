@@ -32,11 +32,14 @@ service cloud.firestore {
       // client can create a device or make itself the owner.
       allow create: if false;
 
-      // The owner may update their own device (nickname, app_panic, ...) but
-      // never change who owns it.
+      // The owner may change only the nickname and start an in-app panic
+      // (app_panic). Everything else on the device - owner, panic state,
+      // stand-downs, acknowledgements, lost-signal flags - is written only by
+      // the backend (main.py and the Cloud Functions), so an app can't fake
+      // or silence an emergency. Ending one goes through resolvePanic.
       allow update: if request.auth != null
         && isOwner(deviceId)
-        && request.resource.data.owner_user_id == resource.data.owner_user_id;
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['nickname', 'app_panic']);
 
       // The owner can always read their device. A linked emergency contact can
       // read it too, so their app can show the same live map during/after a
@@ -67,6 +70,12 @@ service cloud.firestore {
 
       // One record per panic (started/resolved, source, who was notified),
       // written only by the dispatchPanicAlerts Cloud Function.
+      // Silent alerts (duress PIN): contacts only. Whoever holds the owner's
+      // phone must not be able to see that contacts were alerted.
+      match /silent_alerts/{alertId} {
+        allow read: if request.auth != null && isLinkedContact(deviceId);
+        allow write: if false;
+      }
       match /alerts/{alertId} {
         allow read: if request.auth != null
           && (isOwner(deviceId) || isLinkedContact(deviceId));

@@ -21,11 +21,15 @@ SECTION 1: BACKEND - PROPERTIES, FEATURES & ENDPOINTS
   Platform       Google Cloud Run, container built via Cloud Build from source
   Region         europe-west1 - same region as Firestore, minimizing write
                  latency between telemetry ingestion and database writes
-  Availability   min-instances=1 - no cold-start delay on a panic event
+  Availability   min-instances=0 during development (scales to zero, no idle
+                 cost; the first request after idle takes ~1-10 s). Set to
+                 1 before production so a panic is never delayed by a
+                 cold start.
   Identity       firebase-adminsdk-fbsvc@psars-26.iam.gserviceaccount.com
                  (attached IAM service account, not a key file)
-  Stack          FastAPI + Uvicorn, firebase-admin (Firestore + FCM),
-                 Termii SMS, Python 3.12
+  Stack          FastAPI + Uvicorn, firebase-admin (Firestore), Python 3.12.
+                 Alerts (FCM push + Termii SMS) are sent by Cloud Functions,
+                 not by this service.
 
 --------------------------------------------------------------------------------
 1.2 ENDPOINT REFERENCE
@@ -46,8 +50,30 @@ SECTION 1: BACKEND - PROPERTIES, FEATURES & ENDPOINTS
     device_id   string    required   must match a provisioned device
     latitude    float     required   decimal degrees
     longitude   float     required   decimal degrees
-    panic       boolean   optional   default false. true triggers alert dispatch
-    battery     float     optional   percentage, if the unit reports it
+    panic       boolean   optional   default false. See PANIC STATE below.
+    cancel      boolean   optional   default false. true on the ping after
+                                     the wearer deliberately cancels.
+    press_id    integer   optional   +1 on every real press of the panic
+                                     control. Keep it in NVS.
+    battery     float     optional   percentage 0-100, if the unit reports it
+
+  PANIC STATE - panic is a state, not a one-off event:
+    - Send panic=true on EVERY ping while the panic is active.
+    - The first ping with panic=true starts the alert (contacts are
+      notified once). Repeat pings don't re-alert.
+    - Only cancel=true ends it (contacts get "marked safe"). A plain
+      panic=false does NOT end a panic, so a unit that reboots and comes
+      back reporting false can't falsely tell everyone the wearer is safe.
+      Keep the latch (and press_id) in NVS so it survives a restart.
+    - A device that goes silent mid-panic never ends it either. After
+      ~90 s without a ping, contacts are told "signal lost" with the last
+      known location; when pings resume they're told it's back.
+    - A contact or the owner can end the panic from the app once the
+      wearer is found ("Mark safe"). If the unit is still sending
+      panic=true for that same press_id, the backend ignores it and the
+      reply carries command "stand_down": turn the panic off and stop
+      sending panic=true. A NEW press (higher press_id) always starts a
+      new alert.
 
   EXAMPLE REQUEST
 
@@ -56,10 +82,12 @@ SECTION 1: BACKEND - PROPERTIES, FEATURES & ENDPOINTS
     Content-Type: application/json
 
     {
-      "device_id": "psars_node_01",
+      "device_id": "hzqcsm-ngu8zp",
       "latitude": 7.377541,
       "longitude": 3.947022,
       "panic": true,
+      "cancel": false,
+      "press_id": 7,
       "battery": 41.5
     }
 
@@ -67,16 +95,32 @@ SECTION 1: BACKEND - PROPERTIES, FEATURES & ENDPOINTS
 
     {
       "status": "success",
-      "panic_triggered": true
+      "panic_triggered": true,
+      "alert": "acknowledged",
+      "command": null
     }
 
+  RESPONSE FIELDS - the reply is the ONLY way the backend talks to the
+  device. The unit never listens for incoming messages; it only reads the
+  reply to its own authenticated HTTPS request, and must ignore commands
+  from any other channel (SMS included).
+    panic_triggered   the panic state the backend now holds
+    alert             "none" | "active" | "acknowledged" (a contact has
+                      tapped "I'm responding" - e.g. a light/buzz pattern)
+    command           null, or "stand_down" (see PANIC STATE)
+
   RESPONSE CODES
-    200   Telemetry recorded. If panic=true, every emergency contact has
-          already been dispatched to by the time this returns.
+    200   Telemetry recorded. If this ping starts or ends a panic, alerts
+          go out a moment later from a Cloud Function (not before 200).
     401   Missing/malformed Authorization header, unknown or unprovisioned
           device_id, or a key that doesn't match - no data is written in
-          any of these cases.
+          any of these cases. 5 wrong keys for one device_id within
+          15 min are logged as a security event.
+    403   Device locked (provision_device.py --lock, e.g. reported stolen
+          or key leaked). Stop sending; contact the backend team.
     422   Body failed schema validation (wrong type, missing required field).
+    429   Pinged within 2 s of the previous ping. Not stored; wait and
+          send the next one normally.
     500   Unexpected server-side failure.
 
   ALERTS ARE NO LONGER SENT FROM THIS ENDPOINT. It only records the ping
@@ -86,17 +130,17 @@ SECTION 1: BACKEND - PROPERTIES, FEATURES & ENDPOINTS
   contact on EVERY panic ping, i.e. an SMS every heartbeat during a panic.
 
   WHAT HAPPENS INTERNALLY, IN ORDER
-    1. Hash the provided key and compare it (constant-time) against the
-       stored hash for device_id. Anything else stops here before any
-       Firestore write happens.
-    2. Append the ping to devices/{device_id}/locations as a permanent
-       history record.
-    3. Merge-update devices/{device_id}.latest_location and last_seen.
-    4. If panic is true: read every document in
-       devices/{device_id}/emergency_contacts. For each contact with an
-       fcm_token, send a high-priority push. For every contact's
-       phone_number, send an SMS with a Google Maps link - regardless of
-       whether that contact has the app.
+    1. Refuse a locked device (403). Hash the provided key and compare it
+       (constant-time) against the stored hash for device_id; failures
+       are counted. Anything else stops here before any write.
+    2. In one transaction: throttle (429), work out the new panic state
+       (panic_logic.py), append the ping to devices/{id}/locations, and
+       update latest_location, last_seen and device_panic.
+    3. A move faster than 900 km/h since the last ping is logged as a
+       security event (a cloned key or bad GPS); the ping is kept.
+    4. Return 200 with alert/command. The device_panic write then
+       triggers dispatchPanicAlerts, which notifies contacts only when
+       the panic state changes (see PANIC STATE above).
 
 --------------------------------------------------------------------------------
 1.3 DATA MODEL
@@ -105,7 +149,22 @@ SECTION 1: BACKEND - PROPERTIES, FEATURES & ENDPOINTS
   devices/{device_id}
     owner_user_id     uid of the account that claimed this unit
     last_seen         server timestamp of the most recent ping
-    latest_location   { latitude, longitude, panic, battery, timestamp }
+    latest_location   { latitude, longitude, panic, reported_panic,
+                        press_id, battery, timestamp } - panic is the
+                        state the backend holds; reported_panic is what
+                        the unit sent
+    device_panic      { active, press_id, started_at, ended_at }
+    stand_down        { press_id, at, by_name } - set by resolvePanic
+                      while a unit may still be stuck on panic=true
+    alert_acks        { uid: { name, at } } - contacts responding
+    signal_lost       { at, last_seen } - device went silent mid-panic
+    last_resolution   { by: device|owner|contact, name, at }
+    Only nickname and app_panic can be written by the owner's app; all of
+    the above is backend-only (firestore.rules).
+
+  security_events/{id}
+    { device_id, kind, details, at } - repeated failed keys, impossible
+    jumps. Backend/console only; also logged at WARNING.
 
   devices/{device_id}/locations/{id}
     Full ping history, one document per telemetry POST.
@@ -123,6 +182,10 @@ SECTION 1: BACKEND - PROPERTIES, FEATURES & ENDPOINTS
     that's what lets Firestore rules grant them read access to the device.
     Written by the linkContactByEmail Cloud Function (the app can't look
     other accounts up itself); the owner may still delete records directly.
+
+  devices/{device_id}/silent_alerts/{id}
+    Same fields as alerts, for a duress PIN alert. Contacts can read it;
+    the owner cannot, as someone may be holding their phone.
 
   devices/{device_id}/alerts/{id}
     type, status (active|resolved), source (device|app), latitude,
@@ -176,12 +239,25 @@ SECTION 1: BACKEND - PROPERTIES, FEATURES & ENDPOINTS
                                whose email is verified, the record is keyed
                                by that uid with user_id + fcm_token set;
                                otherwise it's stored SMS-only.
+    acknowledgePanic           Callable, from a linked contact's app ("I'm
+                               responding"). Records alert_acks, pushes the
+                               owner and the other contacts; the device's
+                               next reply says alert "acknowledged".
+    resolvePanic               Callable, from the owner ("I'm safe") or a
+                               linked contact who found them ("Mark safe").
+                               Ends app and hardware panics; sets
+                               stand_down for a unit still sending panic.
+    watchSilentPanics          Scheduled, every 2 min. A panicking device
+                               silent for 90 s: contacts get "signal lost"
+                               + last known location (alert stays active).
     dispatchPanicAlerts        Trigger: any devices/{id} update. The one
                                place alerts are sent from. Acts only when a
-                               panic starts (latest_location.panic from the
+                               panic starts (device_panic.active from the
                                hardware, or app_panic.active from the app)
                                or ends: push + SMS to each contact once, a
-                               "marked safe" message at the end, skipping
+                               "marked safe" message at the end (naming the
+                               contact if one resolved it), "signal is
+                               back" after a lost signal, skipping
                                contacts whose receiveAlerts is off. Records
                                each panic in devices/{id}/alerts. Termii key:
                                Secret Manager secret TERMII_API_KEY. SMS
@@ -233,8 +309,11 @@ SECTION 1: BACKEND - PROPERTIES, FEATURES & ENDPOINTS
     the specific owner or linked contact - verified deployed and tested
     against both allowed and denied cases.
 
-  - Always warm. A pinned minimum instance means a panic event is never
-    delayed by a cold start.
+  - Warm on demand. In production a pinned minimum instance means a panic
+    event is never delayed by a cold start. During development it scales
+    to zero to avoid idle cost; restore with:
+    gcloud run services update psars-api --min-instances 1 \
+      --region europe-west1 --project psars-26
 
 --------------------------------------------------------------------------------
 1.5 SECURITY SCORECARD
@@ -248,8 +327,9 @@ SECTION 1: BACKEND - PROPERTIES, FEATURES & ENDPOINTS
     plaintext.
 
   ENDPOINT AUTHENTICATION ................................ STRONG
-    Per-device hashed key, constant-time compare. Gap: no rate limiting or
-    lockout yet on repeated failed attempts.
+    Per-device hashed key, constant-time compare. Pings closer than 2 s
+    are refused (429); repeated wrong keys and impossible jumps are logged
+    as security events; a unit can be locked (403) with one command.
 
   CREDENTIAL HANDLING ..................................... STRONG
     No private key shipped in the container; backend runs as an attached
@@ -294,12 +374,13 @@ team owns.
      headers and the JSON body exactly as specified in Section 1.2 - the
      backend validates strictly and returns 422 on any schema mismatch.
 
-  2. Get a key for every unit before it ships.
-     Each physical device needs its own key, generated by running the
-     provisioning script (provision_device.py) once per device_id. Request
-     this from the backend team per unit or per batch - a device with no
-     provisioned key gets 401 on every request, permanently, until it's
-     provisioned.
+  2. Get credentials for every unit before it ships.
+     provision_device.py (run by the backend team, per unit or per batch)
+     generates three values for each unit: the device_id, the API key and
+     the pairing code. Flash the device_id and API key into the unit; print
+     the pairing card (QR of "device_id:pairing_code" plus the same text)
+     and seal it in the box. A unit that isn't provisioned gets 401 on
+     every request.
 
   3. Store the key in flash/NVS, never in source or logs.
      The raw key is shown exactly once at provisioning time. It must be
@@ -307,23 +388,47 @@ team owns.
      logged, or transmitted anywhere except inside the Authorization
      header of its own telemetry requests.
 
-  4. Assign each unit a unique, non-guessable device_id.
-     Avoid sequential IDs like psars_node_01, _02 for real production
-     units - prefer a random or serial-derived identifier so device IDs
-     can't be enumerated.
+  4. Use the device_id from provisioning - don't invent one.
+     IDs look like hzqcsm-ngu8zp (random, so they can't be guessed). The
+     device_id in the JSON body must match the one the key was issued
+     for, or the request gets 401.
 
   5. Handle every response code deliberately.
      200 = delivered.
      401 = this unit is misconfigured or unprovisioned - treat as a
            firmware/provisioning fault, not a network retry.
      422 = a firmware bug in the payload.
+     403 = locked by the backend team - stop sending.
+     429 = sent too fast (under 2 s apart) - just carry on.
      5xx = transient; retry with backoff.
 
-  6. Decide and document a ping interval.
-     The backend enforces no fixed frequency - pick a periodic heartbeat
-     (e.g. every few minutes) and fire an immediate, retried-until-
-     acknowledged request the instant the panic control is triggered,
-     independent of the regular heartbeat cycle.
+  6. Ping interval.
+     - Heartbeat at least every 5 minutes; every 30-60 s is recommended
+       (smoother live map for contacts). The app can only pair a unit that
+       has pinged in the last 15 minutes, so the unit must be on and
+       online while its owner pairs it.
+     - The instant the panic control is pressed, send a ping immediately
+       (retry until 200), then ping every 10-15 s while the panic lasts,
+       always with panic=true (see PANIC STATE in 1.2).
+
+  6b. Panic latch, cancel and replies.
+     - Each real press: press_id + 1, panic=true. Keep both in NVS so a
+       reboot resumes the panic instead of dropping it.
+     - Wearer cancels: send one ping with cancel=true, panic=false.
+     - Read every 200 reply: command "stand_down" = clear the latch and
+       stop sending panic=true; alert "acknowledged" = tell the wearer
+       help is coming.
+     - Verify the server's certificate (pin it if possible) and act on
+       commands only from these replies.
+
+  6a. Timeouts and HTTPS.
+     - The service sleeps when idle, so the first request after a quiet
+       spell can take up to ~10 s (measured 8 s; then ~1 s). Use an HTTP
+       timeout of at least 30 s before retrying.
+     - HTTPS only, TLS 1.2 or newer. The SIM800L's built-in SSL is old
+       and often fails against modern servers - plan to run TLS on the
+       ESP32 instead (e.g. TinyGSM for the modem + an ESP32 TLS client
+       such as SSLClient/BearSSL), and test against the live URL early.
 
   7. Plan for flash encryption + secure boot.
      Not yet implemented - flagged in the scorecard above as the main open
@@ -341,11 +446,10 @@ team owns.
   2. Normalize phone numbers to digits only with country code.
      phone_number goes straight to Termii - no "+", spaces or dashes.
 
-  3. Treat device claiming as first-come, permanent.
-     Claiming a device is a Firestore create that only succeeds if nobody
-     owns it yet. Handle the failure case specifically - a
-     permission-denied here means "already connected to another account,"
-     not a generic error.
+  3. Pair devices through claimDevice.
+     The app scans the box card and calls claimDevice; it never writes the
+     owner itself. Handle its reasons specifically (already owned, wrong
+     code, device offline / not pinged in 15 minutes).
 
   4. Add and edit contacts through linkContactByEmail.
      Name, phone number and email are all required. The function does the
@@ -377,13 +481,19 @@ SUMMARY: WHAT'S LIVE TODAY, AND WHAT'S NEXT
 SHIPPED
 --------------------------------------------------------------------------------
 
-  [x] Backend deployed to Cloud Run, europe-west1, always warm
+  [x] Backend deployed to Cloud Run, europe-west1 (scale-to-zero until
+      production; one setting restores always-warm)
   [x] Per-device authentication, hashed keys - one compromised unit does
       not compromise the fleet
   [x] No credential file in production - IAM-based backend identity
   [x] Firestore rules: owner-claim + linked-contact live viewing
-  [x] Two Cloud Functions keeping contact records in sync automatically
-  [x] Full React Native build guide, ready to implement against
+  [x] Nine Cloud Functions: pairing, release, contact linking by verified
+      email, token sync, one-alert-per-panic dispatch, "I'm responding",
+      resolve from the app, and the lost-signal watcher
+  [x] Panic ends only on a deliberate cancel or a resolve; stuck units
+      are told to stand down; throttling, lockout and security events
+  [x] PSARS mobile app (Expo) built and tested on a real phone: sign-in,
+      pairing, contacts, live map, push notifications
 
 --------------------------------------------------------------------------------
 ROADMAP
@@ -398,20 +508,13 @@ ROADMAP
       Closes the physical key-extraction gap flagged in the scorecard.
       Owned by the hardware team.
 
-  P1  Rate limiting on the telemetry endpoint
-      A valid key can currently be replayed without limit. Add per-device
-      throttling.
-
-  P2  Structured logging & failure alerting
-      Nothing currently pages anyone on repeated auth failures for a
-      device - a real signal for a lost or compromised unit.
+  P2  Page someone on security events
+      Repeated failed keys and impossible jumps are now recorded and
+      logged at WARNING; add a Cloud Logging alert so a person is told.
 
   P2  Documented key rotation procedure
       No process yet for revoking and reissuing a specific device's key
       if it's ever suspected leaked.
-
-  P3  Build the React Native app
-      The guide is complete; the app itself hasn't been scaffolded yet.
 
   P3  Multi-device-per-user support
       Current schema allows exactly one device per account - revisit if

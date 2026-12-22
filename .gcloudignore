@@ -14,3 +14,6 @@ provision_device.py
 PSARS_ReactNative_Client_Guide.txt
 .git/
 test_device.json
+test_panic_logic.py
+test_deffee_link.py
+TODO.md
