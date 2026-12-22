@@ -127,6 +127,17 @@ def reissue_pairing(db, device_id: str) -> str:
     return pairing_code
 
 
+def set_locked(db, device_id: str, locked: bool):
+    """A locked unit gets 403 on every ping - for a stolen unit or a leaked key."""
+    auth_ref = db.collection("devices").document(device_id).collection("secrets").document("auth")
+    if not auth_ref.get().exists:
+        sys.exit(f"'{device_id}' isn't a provisioned device.")
+    update = {"locked": locked}
+    if not locked:
+        update.update({"failed_auth_count": 0, "failed_auth_window_start": None})
+    auth_ref.update(update)
+
+
 def main():
     parser = argparse.ArgumentParser(description="Provision PSARS units.")
     parser.add_argument("--count", type=int, default=1, help="how many units to provision")
@@ -136,9 +147,16 @@ def main():
         help=f"provision one unit and save its credentials to {TEST_DEVICE_FILE} for test.py",
     )
     parser.add_argument("--reissue-pairing", metavar="DEVICE_ID", help="replace a unit's pairing code")
+    parser.add_argument("--lock", metavar="DEVICE_ID", help="refuse every ping from this unit (stolen / key leaked)")
+    parser.add_argument("--unlock", metavar="DEVICE_ID", help="accept this unit's pings again")
     args = parser.parse_args()
 
     db = init_firestore()
+
+    if args.lock or args.unlock:
+        set_locked(db, args.lock or args.unlock, bool(args.lock))
+        print(f"'{args.lock or args.unlock}' is now {'locked' if args.lock else 'unlocked'}.")
+        return
 
     if args.reissue_pairing:
         code = reissue_pairing(db, args.reissue_pairing)

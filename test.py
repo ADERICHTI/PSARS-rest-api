@@ -71,6 +71,8 @@ class Device:
         self.heading = random.uniform(0, 2 * math.pi)
         self.battery = round(random.uniform(78, 100), 1)
         self.panic = False
+        self.cancel = False       # sent once, on the ping after the wearer cancels
+        self.press_id = 0         # +1 on every real press (firmware keeps it in NVS)
         self.lock = threading.Lock()
         self.stopped = threading.Event()
         print(f"Device {device_id} powered on near {name}.")
@@ -92,6 +94,8 @@ class Device:
             "latitude": round(self.lat, 6),
             "longitude": round(self.lng, 6),
             "panic": self.panic,
+            "cancel": self.cancel,
+            "press_id": self.press_id,
             "battery": self.battery,
         }
 
@@ -113,14 +117,28 @@ class Device:
                     timeout=15,
                 )
                 if r.status_code == 200:
-                    tag = "PANIC " if payload["panic"] else ""
+                    reply = r.json()
+                    with self.lock:
+                        if payload["cancel"]:
+                            self.cancel = False
+                        if reply.get("command") == "stand_down" and self.panic:
+                            # Resolved in the app by the owner or a contact.
+                            self.panic = False
+                            print("  Backend says STAND DOWN - panic resolved in the app.")
+                    tag = "PANIC " if payload["panic"] else "CANCEL " if payload["cancel"] else ""
+                    alert = reply.get("alert")
+                    if alert and alert != "none":
+                        tag += f"[alert {alert}] "
                     print(
                         f"  [{time.strftime('%H:%M:%S')}] {tag}sent {payload['latitude']}, "
                         f"{payload['longitude']}  battery {payload['battery']}%  -> 200"
                     )
                     print(f"      https://maps.google.com/?q={payload['latitude']},{payload['longitude']}")
                     return True
-                if r.status_code in (401, 422):
+                if r.status_code == 429:
+                    print("  throttled (429) - pinging too fast")
+                    return False
+                if r.status_code in (401, 403, 422):
                     raise ConfigFault(f"{r.status_code}: {r.text}")
                 print(f"  server error {r.status_code}, retrying in {delay}s")
             except requests.RequestException as e:
@@ -175,7 +193,7 @@ def main():
     device = Device(device_id, api_key, LOCAL_URL if args.local else DEPLOYED_URL, args.interval)
     threading.Thread(target=device.heartbeat_loop, daemon=True).start()
 
-    print("Commands: p = PANIC, s = safe (release panic), Enter = ping now, q = power off\n")
+    print("Commands: p = PANIC, s = safe (cancel panic), Enter = ping now, q = power off\n")
     while not device.stopped.is_set():
         try:
             cmd = input().strip().lower()
@@ -188,12 +206,14 @@ def main():
         elif cmd == "p":
             with device.lock:
                 device.panic = True
-            print("PANIC button pressed - alerting contacts...")
+                device.press_id += 1
+            print(f"PANIC button pressed (press {device.press_id}) - alerting contacts...")
             send_now(device, retry_until_acked=True)
         elif cmd == "s":
             with device.lock:
                 device.panic = False
-            print("Panic released.")
+                device.cancel = True
+            print("Panic cancelled by the wearer.")
             send_now(device)
         elif cmd == "":
             send_now(device)

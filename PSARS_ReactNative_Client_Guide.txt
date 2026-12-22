@@ -1673,5 +1673,46 @@ SECTION 16: KNOWN LIMITATIONS / FUTURE WORK
    release" bugs.
 
 ================================================================================
+SECTION 17: DEFFEE (SMART SAFETY ENGINE) - WHAT THE APP MUST DO
+================================================================================
+
+Deffee learns how the owner normally moves and asks "Are you okay?" when
+something looks wrong. Backend: deffee_link.py, main.py. Engine: ../deffee.
+For the first 14 days it only learns and sends nothing. Say so plainly
+("Learning your routine. Use the panic button if you need help.").
+
+Device document fields (read only; unix seconds):
+  check_in       {active, asked_at, wait_s}
+                 Open the "Are you okay?" screen. Buzz every 30 s until
+                 asked_at + wait_s, then contacts are alerted. wait_s starts
+                 at 180 and shrinks as Deffee learns how fast they answer.
+  deffee_panic   {active, reasons, message, silent, started_at}
+                 A Deffee alert; contacts get it like any panic (source
+                 "deffee" on their alert record). If silent is true (duress
+                 PIN, or 3 wrong PINs) the OWNER's app and unit must show
+                 nothing at all. Contacts' apps show it as normal.
+  deffee_notice  {at, reasons}   a quiet note for the owner only.
+
+Endpoints (Cloud Run, Authorization: Bearer <Firebase ID token>, owner only):
+  POST /api/v1/deffee/answer    {device_id, reply: "fine"|"help", pin?}
+       With PINs set, "fine" needs a PIN. The safe and duress PIN both
+       return 200 {"status":"ok"}: show the same screen for both.
+       400 "Wrong PIN" for a typo; the 3rd wrong one is treated as danger.
+  POST /api/v1/deffee/settings  {device_id, learning?, safe_pin?, duress_pin?, pin?}
+       pin = the current safe PIN; needed to change PINs or turn learning
+       off once PINs are set (400 "PIN needed" / "Wrong PIN"). The duress
+       PIN returns ok, changes nothing and alerts contacts silently.
+       409 = no PINs yet and a check-in is open: answer it first.
+       PINs: 4-8 digits, both together, different. learning:false stops
+       Deffee and deletes everything it learned (ask "are you sure?").
+
+Alert history: devices/{id}/alerts now has reasons and message for Deffee
+alerts (source "deffee"). Silent ones are in devices/{id}/silent_alerts,
+readable by contacts only: show both lists in the contact's app.
+
+To build: the check-in screen, PIN setup, a learning on/off switch with
+the consent text, "Learning: day N of 14", and hiding silent alerts.
+
+================================================================================
 END OF DOCUMENT
 ================================================================================

@@ -1,5 +1,6 @@
 const { onDocumentUpdated } = require("firebase-functions/v2/firestore");
 const { onCall, HttpsError } = require("firebase-functions/v2/https");
+const { onSchedule } = require("firebase-functions/v2/scheduler");
 const { defineSecret, defineString } = require("firebase-functions/params");
 const { logger } = require("firebase-functions");
 const { getMessaging } = require("firebase-admin/messaging");
@@ -291,9 +292,27 @@ const TERMII_SENDER_ID = defineString("TERMII_SENDER_ID", { default: "Termii" })
 const TERMII_URL = "https://v4.api.termii.com/api/sms/send";
 
 function panicState(data) {
-  const device = !!data?.latest_location?.panic;
+  // device_panic is the state main.py holds (a panic ends only on a
+  // deliberate cancel or a resolve from the app); latest_location.panic is
+  // the fallback for documents written before it existed.
+  const device = data?.device_panic ? !!data.device_panic.active : !!data?.latest_location?.panic;
   const app = !!data?.app_panic?.active;
-  return { device, app, any: device || app };
+  // deffee_panic: written by main.py when Deffee (the routine-learning engine) finds no answer to
+  // "Are you okay?", a call for help, or the duress PIN. It goes out like any panic.
+  const deffee = !!data?.deffee_panic?.active;
+  return { device, app, deffee, any: device || app || deffee };
+}
+
+// A silent Deffee alert (duress PIN): someone may be holding the owner's phone, so nothing about it
+// may reach that phone. Its history is in silent_alerts, which the rules let only contacts read.
+function isSilent(data) {
+  const s = panicState(data);
+  return s.deffee && !!data.deffee_panic.silent && !s.device && !s.app;
+}
+
+async function activeAlertRef(deviceRef, alertId) {
+  const silent = deviceRef.collection("silent_alerts").doc(alertId);
+  return (await silent.get()).exists ? silent : deviceRef.collection("alerts").doc(alertId);
 }
 
 function panicCoords(data) {
@@ -340,7 +359,9 @@ async function markContacts(deviceId, active, source) {
   await batch.commit();
 }
 
-async function notifyContacts(deviceId, { title, body, sms, data }) {
+// sms: null sends push only (for updates that don't justify an SMS each).
+// exceptUid: a contact not to notify (e.g. the one who just acted).
+async function notifyContacts(deviceId, { title, body, sms, data, exceptUid = null }) {
   const contacts = await db.collection("devices").doc(deviceId).collection("emergency_contacts").get();
   const apiKey = TERMII_API_KEY.value();
   let push = 0;
@@ -350,6 +371,7 @@ async function notifyContacts(deviceId, { title, body, sms, data }) {
   await Promise.all(
     contacts.docs.map(async (doc) => {
       const c = doc.data();
+      if (exceptUid && doc.id === exceptUid) return;
       if (c.permissions?.receiveAlerts === false) {
         skipped += 1;
         return;
@@ -368,11 +390,52 @@ async function notifyContacts(deviceId, { title, body, sms, data }) {
           logger.warn("Push failed", { contact: doc.id, code: e.code });
         }
       }
-      if (c.phone_number && (await sendSms(apiKey, c.phone_number, sms))) smsSent += 1;
+      if (sms && c.phone_number && (await sendSms(apiKey, c.phone_number, sms))) smsSent += 1;
     }),
   );
   logger.info("Contacts notified", { deviceId, contacts: contacts.size, push, sms: smsSent, skipped });
   return { contacts: contacts.size, push, sms: smsSent, skipped };
+}
+
+async function pushTo(token, { title, body, data }) {
+  if (!token) return false;
+  try {
+    await getMessaging().send({
+      token,
+      notification: { title, body },
+      data,
+      android: { priority: "high", notification: { channelId: "panic_alerts", sound: "default" } },
+      apns: { payload: { aps: { sound: "default" } } },
+    });
+    return true;
+  } catch (e) {
+    logger.warn("Push failed", { code: e.code });
+    return false;
+  }
+}
+
+function mapUrl(coords) {
+  return coords ? `https://maps.google.com/?q=${coords.lat},${coords.lng}` : null;
+}
+
+// "9:42 pm", in Nigerian time, for messages.
+function clockTime(ts) {
+  const d = ts?.toDate ? ts.toDate() : ts instanceof Date ? ts : null;
+  return d ? d.toLocaleTimeString("en-NG", { timeZone: "Africa/Lagos", hour: "numeric", minute: "2-digit" }) : "unknown time";
+}
+
+function safeMessage(after, name) {
+  const r = after.last_resolution;
+  if (r?.by === "contact") {
+    return {
+      body: `${r.name || "An emergency contact"} has marked ${name} safe.`,
+      sms: `PSARS: ${r.name || "An emergency contact"} has marked ${name} safe. The emergency alert is over.`,
+    };
+  }
+  return {
+    body: `${name} has marked themselves safe.`,
+    sms: `PSARS: ${name} has marked themselves safe. The emergency alert is over.`,
+  };
 }
 
 exports.dispatchPanicAlerts = onDocumentUpdated(
@@ -382,24 +445,68 @@ exports.dispatchPanicAlerts = onDocumentUpdated(
     const after = event.data.after.data();
     const was = panicState(before);
     const now = panicState(after);
-    if (was.any === now.any) return;
-
     const deviceId = event.params.deviceId;
     const deviceRef = db.collection("devices").doc(deviceId);
     const name = after.owner_name || "A PSARS user";
     const coords = panicCoords(after);
-    const mapLink = coords ? `https://maps.google.com/?q=${coords.lat},${coords.lng}` : null;
+    const mapLink = mapUrl(coords);
+
+    if (was.any === now.any) {
+      // Already alerting, and now the duress PIN was used. The owner's history shows it as over;
+      // the real record moves to silent_alerts, and contacts are told.
+      if (isSilent(after) && was.any && !isSilent(before)) {
+        const { reasons, message } = after.deffee_panic;
+        if (after.active_alert_id) {
+          const open = deviceRef.collection("alerts").doc(after.active_alert_id);
+          const record = (await open.get()).data() || {};
+          const batch = db.batch();
+          batch.set(deviceRef.collection("silent_alerts").doc(open.id), { ...record, reasons, message });
+          batch.set(open, { status: "resolved", resolved_at: FieldValue.serverTimestamp(), resolved_by: { by: "owner", name: null } }, { merge: true });
+          batch.update(deviceRef, { alert_acks: FieldValue.delete() });
+          await batch.commit();
+        }
+        await notifyContacts(deviceId, {
+          title: "PSARS EMERGENCY ALERT",
+          body: `${name} may be in danger. ${message}`.slice(0, 400),
+          sms: `EMERGENCY: ${name} may be in danger. ${message}`.slice(0, 400) + (mapLink ? ` Live location: ${mapLink}` : ""),
+          data: { type: "panic", lat: String(coords?.lat ?? ""), lng: String(coords?.lng ?? "") },
+        });
+        return;
+      }
+      // Same panic state. The one other change worth telling contacts about:
+      // a panicking device that had gone silent is sending again.
+      if (now.any && before.signal_lost && !after.signal_lost) {
+        await deviceRef.collection("emergency_contacts").get().then((snap) => {
+          const batch = db.batch();
+          snap.docs.forEach((doc) => {
+            if (doc.get("alert.active")) batch.update(doc.ref, { "alert.signal_lost_at": FieldValue.delete() });
+          });
+          return batch.commit();
+        });
+        await notifyContacts(deviceId, {
+          title: "PSARS: signal is back",
+          body: `${name}'s device is sending its location again. Tap to see it.`,
+          sms: `PSARS: ${name}'s device is sending its location again.${mapLink ? ` Live location: ${mapLink}` : ""}`,
+          data: { type: "signal_restored" },
+        });
+      }
+      return;
+    }
 
     if (now.any) {
-      const source = now.app && !was.app ? "app" : "device";
+      const source = now.app && !was.app ? "app" : now.deffee && !was.deffee ? "deffee" : "device";
       await markContacts(deviceId, true, source);
+      // A Deffee alert carries the message Gemini wrote (or a plain one): what changed, and when.
+      const what = source === "deffee" ? (after.deffee_panic.message || "").slice(0, 400) : "";
       const notified = await notifyContacts(deviceId, {
         title: "PSARS EMERGENCY ALERT",
-        body: `${name} needs help. Tap to see their live location.`,
-        sms: `EMERGENCY: ${name} triggered a PSARS panic alert.${mapLink ? ` Live location: ${mapLink}` : ""}`,
+        body: what ? `${name} may need help. ${what}` : `${name} needs help. Tap to see their live location.`,
+        sms: what
+          ? `EMERGENCY: ${name} may need help. ${what}${mapLink ? ` Live location: ${mapLink}` : ""}`
+          : `EMERGENCY: ${name} triggered a PSARS panic alert.${mapLink ? ` Live location: ${mapLink}` : ""}`,
         data: { type: "panic", lat: String(coords?.lat ?? ""), lng: String(coords?.lng ?? "") },
       });
-      const alert = await deviceRef.collection("alerts").add({
+      const alert = await deviceRef.collection(isSilent(after) ? "silent_alerts" : "alerts").add({
         type: "panic",
         status: "active",
         source,
@@ -407,26 +514,194 @@ exports.dispatchPanicAlerts = onDocumentUpdated(
         longitude: coords?.lng ?? null,
         started_at: FieldValue.serverTimestamp(),
         notified,
+        // Why Deffee raised it, so people can see the reason later.
+        ...(source === "deffee" ? { reasons: after.deffee_panic.reasons || [], message: after.deffee_panic.message || null } : {}),
       });
       // No panic transition in this write, so it doesn't re-trigger alerts.
-      await deviceRef.set({ active_alert_id: alert.id }, { merge: true });
+      await deviceRef.set(
+        { active_alert_id: alert.id, alert_acks: FieldValue.delete(), signal_lost: FieldValue.delete() },
+        { merge: true },
+      );
       return;
     }
 
+    const message = safeMessage(after, name);
     await markContacts(deviceId, false);
-    await notifyContacts(deviceId, {
-      title: "PSARS: marked safe",
-      body: `${name} has marked themselves safe.`,
-      sms: `PSARS: ${name} has marked themselves safe. The emergency alert is over.`,
-      data: { type: "safe" },
-    });
+    await notifyContacts(deviceId, { title: "PSARS: marked safe", ...message, data: { type: "safe" } });
     if (after.active_alert_id) {
-      await deviceRef
-        .collection("alerts")
-        .doc(after.active_alert_id)
-        .set({ status: "resolved", resolved_at: FieldValue.serverTimestamp() }, { merge: true });
+      await (await activeAlertRef(deviceRef, after.active_alert_id)).set(
+          {
+            status: "resolved",
+            resolved_at: FieldValue.serverTimestamp(),
+            resolved_by: after.last_resolution ? { by: after.last_resolution.by, name: after.last_resolution.name || null } : null,
+          },
+          { merge: true },
+        );
     }
-    await deviceRef.set({ active_alert_id: FieldValue.delete() }, { merge: true });
+    await deviceRef.set(
+      { active_alert_id: FieldValue.delete(), alert_acks: FieldValue.delete(), signal_lost: FieldValue.delete() },
+      { merge: true },
+    );
+  },
+);
+
+// Who is calling, relative to this device: "owner", "contact" (a linked
+// emergency contact - their record is keyed by their uid) or null.
+async function roleOn(deviceSnap, uid) {
+  if (deviceSnap.get("owner_user_id") === uid) return { role: "owner", contact: null };
+  const contact = await deviceSnap.ref.collection("emergency_contacts").doc(uid).get();
+  return contact.exists ? { role: "contact", contact } : { role: null, contact: null };
+}
+
+async function displayName(uid, fallback) {
+  const user = await db.collection("users").doc(uid).get();
+  return (user.exists && user.get("full_name")) || fallback || "An emergency contact";
+}
+
+// A linked contact says "I'm responding". The device's next ping reply says
+// alert: "acknowledged", the owner and the other contacts get a push, and the
+// alert record keeps who responded.
+//
+// Request: { deviceId }   Response: { acknowledged }
+exports.acknowledgePanic = onCall({ region: REGION }, async (request) => {
+  const uid = request.auth?.uid;
+  if (!uid) throw new HttpsError("unauthenticated", "Sign in first.");
+  const deviceId = request.data?.deviceId;
+  if (!deviceId || typeof deviceId !== "string") throw new HttpsError("invalid-argument", "deviceId is required.");
+
+  const deviceRef = db.collection("devices").doc(deviceId);
+  const device = await deviceRef.get();
+  if (!device.exists) throw new HttpsError("not-found", "Device not found.", { reason: "not-found" });
+  const { role, contact } = await roleOn(device, uid);
+  if (role !== "contact" || contact.get("permissions.receiveAlerts") === false) {
+    throw new HttpsError("permission-denied", "Only this person's emergency contacts can respond.", { reason: "not-a-contact" });
+  }
+  if (!panicState(device.data()).any) {
+    throw new HttpsError("failed-precondition", "There's no active emergency.", { reason: "no-active-alert" });
+  }
+  const silent = isSilent(device.data());
+  if (silent ? contact.get("alert.acknowledged_at") : device.get(`alert_acks.${uid}`)) return { acknowledged: true };
+
+  const name = await displayName(uid, contact.get("name"));
+  const batch = db.batch();
+  // The owner's app reads alert_acks, so a silent alert leaves it alone.
+  if (!silent) batch.update(deviceRef, { [`alert_acks.${uid}`]: { name, at: FieldValue.serverTimestamp() } });
+  batch.update(contact.ref, { "alert.acknowledged_at": FieldValue.serverTimestamp() });
+  const alertId = device.get("active_alert_id");
+  if (alertId) {
+    batch.set(
+      await activeAlertRef(deviceRef, alertId),
+      { acknowledged_by: { [uid]: { name, at: FieldValue.serverTimestamp() } } },
+      { merge: true },
+    );
+  }
+  await batch.commit();
+
+  const owner = device.get("owner_name") || "the person";
+  if (!silent) {
+    const ownerUser = await db.collection("users").doc(device.get("owner_user_id")).get();
+    await pushTo(ownerUser.exists ? ownerUser.get("fcm_token") : null, {
+      title: "Help is on the way",
+      body: `${name} is responding to your emergency alert.`,
+      data: { type: "acknowledged", device_id: deviceId },
+    });
+  }
+  await notifyContacts(deviceId, {
+    title: "PSARS: someone is responding",
+    body: `${name} is responding to ${owner}'s emergency.`,
+    sms: null,
+    data: { type: "acknowledged" },
+    exceptUid: uid,
+  });
+  return { acknowledged: true };
+});
+
+// Ends an emergency from the app: the owner ("I'm safe") or a linked contact
+// who has found them. Works whether the panic came from the device or the
+// app. If the device is still reporting panic=true (stuck, damaged, or the
+// wearer can't reach it), stand_down holds it: main.py ignores that press
+// and tells the unit to stand down, until it lets go or is pressed again.
+// dispatchPanicAlerts then sends the "marked safe" message, naming the
+// contact who resolved it.
+//
+// Request: { deviceId }   Response: { resolved }
+exports.resolvePanic = onCall({ region: REGION }, async (request) => {
+  const uid = request.auth?.uid;
+  if (!uid) throw new HttpsError("unauthenticated", "Sign in first.");
+  const deviceId = request.data?.deviceId;
+  if (!deviceId || typeof deviceId !== "string") throw new HttpsError("invalid-argument", "deviceId is required.");
+
+  const deviceRef = db.collection("devices").doc(deviceId);
+  const resolved = await db.runTransaction(async (tx) => {
+    const device = await tx.get(deviceRef);
+    if (!device.exists) throw new HttpsError("not-found", "Device not found.", { reason: "not-found" });
+    const { role, contact } = await roleOn(device, uid);
+    if (!role) throw new HttpsError("permission-denied", "Only the owner or their emergency contacts can do this.", { reason: "not-a-contact" });
+    const state = panicState(device.data());
+    if (!state.any) return false;
+
+    const name = role === "owner" ? device.get("owner_name") || null : await displayName(uid, contact.get("name"));
+    // A silent Deffee alert (duress PIN) may be the owner's phone in someone else's hands: the
+    // owner "resolving" it is answered as if it worked, but only a contact can end it.
+    const deffee = device.get("deffee_panic");
+    const endDeffee = state.deffee && !(deffee.silent && role === "owner");
+    if (!state.device && !state.app && !endDeffee) return true;
+    const updates = {
+      last_resolution: { by: role, uid, name, at: FieldValue.serverTimestamp() },
+    };
+    if (endDeffee) updates.deffee_panic = { ...deffee, active: false, ended_at: FieldValue.serverTimestamp() };
+    if (state.app) updates.app_panic = { active: false, resolved_at: FieldValue.serverTimestamp() };
+    if (state.device) {
+      updates.device_panic = { ...(device.get("device_panic") || {}), active: false, ended_at: FieldValue.serverTimestamp() };
+      updates.stand_down = { press_id: device.get("device_panic.press_id") ?? null, at: FieldValue.serverTimestamp(), by_name: name };
+      if (!device.get("device_panic")) {
+        // Written before device_panic existed: the hardware state is in
+        // latest_location.panic.
+        updates["latest_location.panic"] = false;
+      }
+    }
+    tx.update(deviceRef, updates);
+    return true;
+  });
+  return { resolved };
+});
+
+// A device in panic should ping every 10-15 s. If it goes quiet (destroyed,
+// switched off, out of coverage) the panic stays on - going silent is never
+// "safe" - and contacts are told the signal was lost, with where and when
+// it was last seen. dispatchPanicAlerts tells them when it's back.
+const SIGNAL_LOST_AFTER_MS = 90 * 1000;
+
+exports.watchSilentPanics = onSchedule(
+  { schedule: "every 2 minutes", region: REGION, secrets: [TERMII_API_KEY], timeZone: "Africa/Lagos" },
+  async () => {
+    const snap = await db.collection("devices").where("device_panic.active", "==", true).get();
+    const cutoff = Date.now() - SIGNAL_LOST_AFTER_MS;
+    for (const device of snap.docs) {
+      const lastSeen = device.get("last_seen");
+      if (device.get("signal_lost") || !lastSeen || lastSeen.toMillis() > cutoff) continue;
+
+      const name = device.get("owner_name") || "A PSARS user";
+      const coords = panicCoords(device.data());
+      const mapLink = mapUrl(coords);
+      const when = clockTime(lastSeen);
+      await device.ref.set({ signal_lost: { at: FieldValue.serverTimestamp(), last_seen: lastSeen } }, { merge: true });
+
+      const contacts = await device.ref.collection("emergency_contacts").get();
+      const batch = db.batch();
+      contacts.docs.forEach((doc) => {
+        if (doc.get("alert.active")) batch.update(doc.ref, { "alert.signal_lost_at": lastSeen });
+      });
+      await batch.commit();
+
+      await notifyContacts(device.id, {
+        title: "PSARS: signal lost",
+        body: `${name}'s device stopped sending at ${when}. The alert is still active. Tap for the last known location.`,
+        sms: `PSARS: signal lost from ${name}'s device at ${when}. The emergency is still active.${mapLink ? ` Last known location: ${mapLink}` : ""}`,
+        data: { type: "signal_lost" },
+      });
+      logger.warn("Signal lost during panic", { deviceId: device.id, lastSeen: lastSeen.toDate().toISOString() });
+    }
   },
 );
 
@@ -450,7 +725,13 @@ exports.releaseDevice = onCall({ region: REGION }, async (request) => {
     return { released: false };
   }
 
-  for (const sub of ["emergency_contacts", "alerts", "locations"]) {
+  // Removing the unit deletes the contacts, so it would silence an emergency. The message is the
+  // same for a silent one and gives nothing away.
+  if (panicState(device.data()).any || device.get("check_in.active")) {
+    throw new HttpsError("failed-precondition", "This unit can't be removed right now. Try again later.", { reason: "busy" });
+  }
+
+  for (const sub of ["emergency_contacts", "alerts", "silent_alerts", "locations", "deffee"]) {
     await db.recursiveDelete(deviceRef.collection(sub));
   }
   await deviceRef.set(
@@ -459,6 +740,14 @@ exports.releaseDevice = onCall({ region: REGION }, async (request) => {
       owner_name: FieldValue.delete(),
       nickname: FieldValue.delete(),
       app_panic: FieldValue.delete(),
+      device_panic: FieldValue.delete(),
+      deffee_panic: FieldValue.delete(),
+      check_in: FieldValue.delete(),
+      deffee_notice: FieldValue.delete(),
+      stand_down: FieldValue.delete(),
+      alert_acks: FieldValue.delete(),
+      signal_lost: FieldValue.delete(),
+      last_resolution: FieldValue.delete(),
       active_alert_id: FieldValue.delete(),
       claimed_at: FieldValue.delete(),
       released_at: FieldValue.serverTimestamp(),
