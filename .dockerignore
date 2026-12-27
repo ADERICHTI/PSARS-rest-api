@@ -14,3 +14,4 @@ provision_device.py
 PSARS_ReactNative_Client_Guide.txt
 test_panic_logic.py
 test_deffee_link.py
+deffee-tests/
