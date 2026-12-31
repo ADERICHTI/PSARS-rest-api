@@ -18,3 +18,4 @@ test_panic_logic.py
 test_deffee_link.py
 TODO.md
 deffee-tests/
+test_api_emulator.py

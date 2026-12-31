@@ -221,6 +221,63 @@ class Link(unittest.TestCase):
         _, acts = dl.answer(self.rec, now + 60, "fine")
         self.assertEqual(acts.device["deffee_panic"], {"active": False})
 
+    def panicking(self):
+        return {"owner_user_id": "u", "owner_name": "Ada", "app_panic": {"active": True},
+                "device_panic": {"active": True, "press_id": 7}}
+
+    def test_cancel_without_pins(self):
+        result, acts = dl.cancel_panic(self.rec, self.panicking(), 1000)
+        self.assertEqual(result, "ok")
+        self.assertFalse(acts.device["app_panic"]["active"])
+        self.assertFalse(acts.device["device_panic"]["active"])
+        self.assertEqual(acts.device["stand_down"]["press_id"], 7)
+        self.assertNotIn("deffee_panic", acts.device)
+
+    def test_cancel_needs_the_pin(self):
+        dl.set_pins(self.rec, "2468", "1357")
+        for pin, want in ((None, "pin_needed"), ("0000", "wrong_pin")):
+            result, acts = dl.cancel_panic(self.rec, self.panicking(), 1000, pin)
+            self.assertEqual((result, acts.device), (want, {}))
+        result, acts = dl.cancel_panic(self.rec, self.panicking(), 1000, "2468")
+        self.assertEqual(result, "ok")
+        self.assertNotIn("deffee_panic", acts.device)
+
+    def test_duress_cancel_looks_ended_but_alerts_silently(self):
+        dl.set_pins(self.rec, "2468", "1357")
+        device = self.panicking()
+        result, acts = dl.cancel_panic(self.rec, device, 1000, "1357")
+        self.assertEqual(result, "ok")
+        self.assertFalse(acts.device["app_panic"]["active"])
+        self.assertFalse(acts.device["device_panic"]["active"])
+        self.assertTrue(acts.device["deffee_panic"]["active"] and acts.device["deffee_panic"]["silent"])
+        # Whatever is typed next, the phone keeps saying it worked and the alert stays.
+        device.update(acts.device, app_panic={"active": True})
+        for pin in ("2468", "0000", "1111"):
+            result, acts = dl.cancel_panic(self.rec, device, 1010, pin)
+            self.assertEqual(result, "ok")
+            self.assertTrue(acts.device.get("deffee_panic", {"active": True})["active"])
+        # Until a contact ends it; then the safe PIN is needed again.
+        device["deffee_panic"]["active"] = False
+        self.assertEqual(dl.cancel_panic(self.rec, device, 1020, "0000")[0], "wrong_pin")
+
+    def test_forced_settings_are_shown_then_put_back(self):
+        dl.set_pins(self.rec, "2468", "1357")
+        device = {"owner_user_id": "u"}
+        result, forced = dl.change_settings(self.rec, device, 1000, learning=False, pin="1357")
+        self.assertEqual((result, forced.device["deffee_settings"]), ("ok", {"pins": True, "learning": False}))
+        self.assertFalse(self.rec["settings"]["off"])
+        self.assertEqual(dl.change_settings(self.rec, device | forced.device, 1001, safe_pin="1111",
+                                            duress_pin="2222", pin="9999")[0], "ok")
+        device["deffee_panic"] = {"active": False}
+        acts = dl.Actions()
+        dl._resolved(self.rec, device, acts)
+        self.assertEqual(acts.device["deffee_settings"], {"pins": True, "learning": True})
+
+    def test_first_pins_wait_until_a_panic_is_over(self):
+        self.assertEqual(dl.change_settings(self.rec, self.panicking(), 1000, safe_pin="1111", duress_pin="2222")[0], "busy")
+        result, acts = dl.change_settings(self.rec, {}, 1000, safe_pin="1111", duress_pin="2222")
+        self.assertEqual((result, acts.device["deffee_settings"]), ("changed", {"pins": True, "learning": True}))
+
     def test_saved_record_round_trips(self):
         class Doc:
             def __init__(self, store, key):

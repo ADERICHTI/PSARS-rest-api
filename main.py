@@ -267,6 +267,32 @@ async def deffee_answer(body: DeffeeAnswer, authorization: Optional[str] = Heade
     return {"status": "ok"}
 
 
+class CancelPanic(BaseModel):
+    device_id: str
+    pin: Optional[str] = None        # needed once PINs are set
+
+
+@app.post("/api/v1/panic/cancel")
+async def cancel_panic(body: CancelPanic, authorization: Optional[str] = Header(None)):
+    """The owner's "I'm safe". Contacts end an emergency through the resolvePanic Cloud Function."""
+    device = _owned_device(body.device_id, authorization)
+    now = datetime.now(timezone.utc)
+    result, acts = _deffee_step(db.transaction(), body.device_id,
+                                lambda rec: deffee_link.cancel_panic(rec, device, now.timestamp(), body.pin))
+    if result != "ok":
+        raise HTTPException(status_code=400, detail="Wrong PIN" if result == "wrong_pin" else "PIN needed")
+    d = acts.device
+    if "app_panic" in d:
+        d["app_panic"]["resolved_at"] = now
+    if "device_panic" in d:
+        d["device_panic"]["ended_at"] = now
+        d["stand_down"]["at"] = now
+    if not (d.get("deffee_panic") or {}).get("active"):
+        d["last_resolution"] = {"by": "owner", "uid": device["owner_user_id"], "name": device.get("owner_name"), "at": now}
+    _deffee_act(body.device_id, acts, device.get("owner_user_id"))
+    return {"status": "ok"}          # the same for the duress PIN
+
+
 class DeffeeSettings(BaseModel):
     device_id: str
     learning: Optional[bool] = None  # false: stop, and delete everything Deffee learned
@@ -286,7 +312,7 @@ async def deffee_settings(body: DeffeeSettings, authorization: Optional[str] = H
         raise HTTPException(status_code=400, detail=str(e))
     _deffee_act(body.device_id, acts, device.get("owner_user_id"))
     refused = {"pin_needed": (400, "PIN needed"), "wrong_pin": (400, "Wrong PIN"),
-               "busy": (409, "Answer the check-in first")}.get(result)
+               "busy": (409, "Finish the open check-in or alert first")}.get(result)
     if refused:
         raise HTTPException(status_code=refused[0], detail=refused[1])
     return {"status": "ok"}          # the same for the duress PIN

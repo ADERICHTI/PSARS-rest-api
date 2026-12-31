@@ -1706,15 +1706,25 @@ Endpoints (Cloud Run, Authorization: Bearer <Firebase ID token>, owner only):
        off once PINs are set (400 "PIN needed" / "Wrong PIN"). The duress
        PIN returns ok, changes nothing and alerts contacts silently.
        409 = no PINs yet and a check-in is open: answer it first.
+       Also 409 while a panic is on.
        PINs: 4-8 digits, both together, different. learning:false stops
        Deffee and deletes everything it learned (ask "are you sure?").
+
+  POST /api/v1/panic/cancel     {device_id, pin?}
+       The owner's "I'm safe". Same replies as /deffee/answer. The duress
+       PIN also returns ok: the panic looks ended on the phone and the unit,
+       but contacts get a silent alert that only they can end. Contacts keep
+       using the resolvePanic Cloud Function; it refuses the owner
+       ("pin-needed") once PINs are set.
+
+  deffee_settings on the device doc: {pins, learning} - what to show on the
+       settings screen. pins true = ask for a PIN.
 
 Alert history: devices/{id}/alerts now has reasons and message for Deffee
 alerts (source "deffee"). Silent ones are in devices/{id}/silent_alerts,
 readable by contacts only: show both lists in the contact's app.
 
-To build: the check-in screen, PIN setup, a learning on/off switch with
-the consent text, "Learning: day N of 14", and hiding silent alerts.
+To build: a learning on/off switch with the consent text, "Learning: day N of 14", and hiding silent alerts.
 
 ================================================================================
 END OF DOCUMENT

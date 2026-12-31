@@ -82,6 +82,13 @@ def _resolved(rec, device, acts):
     if ep and ep["level"] == engine.ALERT and not (device.get("deffee_panic") or {}).get("active"):
         engine.resolve(rec["state"])
         rec["message"] = None
+        if ep.get("duress"):                 # a forced change was only shown, never made
+            acts.device["deffee_settings"] = _shown(rec["settings"])
+
+
+def _shown(st, learning=None) -> dict:
+    """What the owner's app shows on its settings screen (devices/{id}.deffee_settings)."""
+    return {"pins": bool(st.get("safe")), "learning": not st.get("off") if learning is None else learning}
 
 
 def _busy(device):
@@ -164,14 +171,16 @@ def change_settings(rec, device, now, learning: Optional[bool] = None, safe_pin:
             if pin is None:
                 return "pin_needed", acts
             kind = _check_pin(st, pin)
-            if kind == "wrong":
+            forced = bool(ep and ep.get("duress"))  # still being forced, whichever PIN comes next
+            if kind == "wrong" and not forced:
                 return "wrong_pin", acts
-            if kind == "duress":
-                _apply(rec, engine.answer(rec["profile"], rec["state"], True, now, duress=True), now, acts)
+            st["tries"] = 0
+            if kind == "duress" or forced:
+                if not forced:
+                    _apply(rec, engine.answer(rec["profile"], rec["state"], True, now, duress=True), now, acts)
+                acts.device["deffee_settings"] = _shown(st, learning)
                 return "ok", acts
-            if ep and ep.get("duress"):
-                return "ok", acts                  # still being forced, whichever PIN comes next
-        elif ep and ep["level"] >= engine.CHECK_IN:
+        elif (ep and ep["level"] >= engine.CHECK_IN) or _busy(device):
             return "busy", acts
     if new_pins:
         set_pins(rec, safe_pin or "", duress_pin or "")
@@ -184,7 +193,30 @@ def change_settings(rec, device, now, learning: Optional[bool] = None, safe_pin:
         acts.device["check_in"] = {"active": False}
     elif learning is True:
         rec["settings"]["off"] = False
+    acts.device["deffee_settings"] = _shown(rec["settings"])
     return "changed", acts
+
+
+def cancel_panic(rec, device, now, pin: Optional[str] = None) -> tuple:
+    """The owner's "I'm safe": ends every panic they can see (app, unit, Deffee). With PINs set it
+    needs one. The duress PIN ends them on their phone and unit just the same, but turns them into
+    a silent alert that only a contact can end. Returns (answer for the app, Actions)."""
+    before = Actions()
+    _resolved(rec, device, before)
+    result, acts = answer(rec, now, "fine", pin)
+    acts.device = {**before.device, **acts.device}
+    if result != "ok":
+        return result, acts
+    ep = rec["state"]["episode"]
+    deffee, unit = device.get("deffee_panic") or {}, device.get("device_panic") or {}
+    if deffee.get("active") and not deffee.get("silent") and not (ep and ep.get("duress")):
+        acts.device["deffee_panic"] = {"active": False}
+    if (device.get("app_panic") or {}).get("active"):
+        acts.device["app_panic"] = {"active": False}
+    if unit.get("active"):
+        acts.device["device_panic"] = {"active": False}
+        acts.device["stand_down"] = {"press_id": unit.get("press_id"), "by_name": device.get("owner_name")}
+    return "ok", acts
 
 
 def answer(rec, now, reply: str, pin: Optional[str] = None) -> tuple:
@@ -204,8 +236,9 @@ def answer(rec, now, reply: str, pin: Optional[str] = None) -> tuple:
         if not pin:
             return "pin_needed", acts        # not a wrong guess: the app just has to ask for it
         kind = _check_pin(st, pin)
-        if kind == "wrong":
+        if kind == "wrong" and not (ep and ep.get("duress")):    # already forced: never say "wrong"
             return "wrong_pin", acts
+        st["tries"] = 0
         duress = kind == "duress"
     v = engine.answer(rec["profile"], rec["state"], True, now, duress=duress)
     _apply(rec, v, now, acts)

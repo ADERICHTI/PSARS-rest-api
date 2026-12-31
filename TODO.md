@@ -19,8 +19,10 @@ Pattern: the unit never listens. The ping reply says something is waiting; the u
 ## App (p-sars)
 - [ ] Release acknowledge / resolve buttons (written, uncommitted).
 - [x] "Are you okay?" screen (`p-sars/src/app/are-you-okay.tsx`, 2026-12-31; preview `psars-app-demo`, port 8087). Needs the API redeployed (check_in.pin, late "fine"), then a try on a real phone.
-- [ ] "I'm Safe - Cancel Alert" (panic-activation) must ask for the PIN too, or an attacker can cancel a panic.
-- [ ] Deffee: PIN setup, learning switch + consent (needs the safe PIN), "day N of 14", contacts' history reads `silent_alerts` too (RN guide section 17).
+- [x] PIN setup (`p-sars/src/app/pin-setup.tsx`) and a PIN on "I'm Safe" (2026-12-31). Deploy the API and `resolvePanic` + `releaseDevice` together, before any app build.
+- [ ] Forgotten Safe PIN: no way back yet (owner to decide how).
+- [ ] Removing the unit should need the Safe PIN too.
+- [ ] Deffee: learning switch + consent (needs the safe PIN), "day N of 14", contacts' history reads `silent_alerts` too (RN guide section 17).
 
 ## Tests
 - `python test_deffee_link.py`, `python test_panic_logic.py`

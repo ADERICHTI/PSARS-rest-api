@@ -95,6 +95,19 @@ async function readAs(uid, path) {
   await fns.releaseDevice.run({ auth: { uid: "owner" }, data: {} });
   check("unit can be removed once it's over", (await ref.get()).get("owner_user_id") === null);
 
+  // With PINs set, "I'm safe" goes through the API, which asks for one
+  pushes.length = sms.length = 0;
+  ref = await unit("pins", { deffee_settings: { pins: true, learning: true } });
+  await write(ref, { app_panic: { active: true } });
+  const refused = await call("resolvePanic", "owner", "pins").catch((e) => e.details?.reason);
+  check("PINs set: the owner can't end a panic without one", refused === "pin-needed" && (await ref.get()).get("app_panic.active"), refused);
+  sms.length = 0;
+  await write(ref, { app_panic: { active: false }, ...alertOf(true, "Danger PIN used.") });
+  check("danger PIN on a panic: contacts are warned, not told it's safe", sms.length === 1 && sms[0].sms.includes("Danger PIN"), sms);
+  check("danger PIN on a panic: the owner's history shows it as over", (await docs(ref, "alerts"))[0].status === "resolved");
+  await call("resolvePanic", "contact", "pins");
+  check("PINs set: a contact can still end it", (await ref.get()).get("deffee_panic.active") === false);
+
   console.log(failed ? `${failed} FAILED` : "ALL PASSED");
   process.exit(failed ? 1 : 0);
 })().catch((e) => { console.error(e); process.exit(1); });

@@ -639,6 +639,10 @@ exports.resolvePanic = onCall({ region: REGION }, async (request) => {
     if (!role) throw new HttpsError("permission-denied", "Only the owner or their emergency contacts can do this.", { reason: "not-a-contact" });
     const state = panicState(device.data());
     if (!state.any) return false;
+    // With PINs set, the owner ends it through the API (/api/v1/panic/cancel), which asks for one.
+    if (role === "owner" && device.get("deffee_settings.pins")) {
+      throw new HttpsError("failed-precondition", "Enter your PIN.", { reason: "pin-needed" });
+    }
 
     const name = role === "owner" ? device.get("owner_name") || null : await displayName(uid, contact.get("name"));
     // A silent Deffee alert (duress PIN) may be the owner's phone in someone else's hands: the
@@ -744,6 +748,7 @@ exports.releaseDevice = onCall({ region: REGION }, async (request) => {
       deffee_panic: FieldValue.delete(),
       check_in: FieldValue.delete(),
       deffee_notice: FieldValue.delete(),
+      deffee_settings: FieldValue.delete(),
       stand_down: FieldValue.delete(),
       alert_acks: FieldValue.delete(),
       signal_lost: FieldValue.delete(),
