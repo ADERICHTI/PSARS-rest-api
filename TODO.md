@@ -17,7 +17,7 @@ Pattern: the unit never listens. The ping reply says something is waiting; the u
 - [ ] Cause of the ~8 min ping gap during the 2026-12-18 panic test.
 
 ## App (p-sars)
-- [ ] Release acknowledge / resolve buttons (written, uncommitted).
+- [ ] First Android build (EAS `preview`, owner's `iardays` Expo account), then `p-sars/TEST_LIST.md` on real phones. Includes the acknowledge / resolve buttons.
 - [x] "Are you okay?" screen (`p-sars/src/app/are-you-okay.tsx`, 2026-12-31; preview `psars-app-demo`, port 8087). Needs the API redeployed (check_in.pin, late "fine"), then a try on a real phone.
 - [x] PIN setup (`p-sars/src/app/pin-setup.tsx`) and a PIN on "I'm Safe" (2026-12-31). Deploy the API and `resolvePanic` + `releaseDevice` together, before any app build.
 - [x] Forgotten Safe PIN (`pin-reset.tsx`): sign in again, contacts told, 24 h wait (2026-12-31).
