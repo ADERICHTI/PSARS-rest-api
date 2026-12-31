@@ -118,7 +118,7 @@ class Link(unittest.TestCase):
         dl.set_pins(self.rec, "2468", "1357")
         acts, _ = self.until_check_in()
         asked = acts.device["check_in"]["asked_at"]
-        self.assertEqual(dl.answer(self.rec, asked + 5, "fine")[0], "wrong_pin")
+        self.assertEqual(dl.answer(self.rec, asked + 5, "fine", "9999")[0], "wrong_pin")
         self.assertEqual(dl.answer(self.rec, asked + 9, "fine", "0000")[0], "wrong_pin")
         result, acts = dl.answer(self.rec, asked + 12, "fine", "1111")
         self.assertEqual(result, "ok")
@@ -200,6 +200,26 @@ class Link(unittest.TestCase):
         r = [dl.change_settings(self.rec, dev, 1.0, learning=False, pin=p) for p in ("0000", "1111", "2222")]
         self.assertEqual([x[0] for x in r], ["wrong_pin", "wrong_pin", "ok"])
         self.assertTrue(r[2][1].device["deffee_panic"]["silent"])
+
+    def test_fine_without_the_pin_is_not_a_wrong_try(self):
+        dl.set_pins(self.rec, "2468", "1357")
+        acts, _ = self.until_check_in()
+        self.assertTrue(acts.device["check_in"]["pin"])
+        now = acts.device["check_in"]["asked_at"] + 10
+        for _ in range(5):
+            self.assertEqual(dl.answer(self.rec, now, "fine")[0], "pin_needed")
+        result, acts = dl.answer(self.rec, now, "fine", "2468")
+        self.assertEqual((result, acts.device["check_in"]), ("ok", {"active": False}))
+        self.assertNotIn("deffee_panic", acts.device)
+
+    def test_a_late_fine_ends_the_alert(self):
+        acts, device = self.until_check_in()
+        self.assertFalse(acts.device["check_in"]["pin"])
+        now = acts.device["check_in"]["asked_at"] + 20
+        _, acts = dl.answer(self.rec, now, "help")
+        self.assertTrue(acts.device["deffee_panic"]["active"])
+        _, acts = dl.answer(self.rec, now + 60, "fine")
+        self.assertEqual(acts.device["deffee_panic"], {"active": False})
 
     def test_saved_record_round_trips(self):
         class Doc:

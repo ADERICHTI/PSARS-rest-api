@@ -262,8 +262,8 @@ async def deffee_answer(body: DeffeeAnswer, authorization: Optional[str] = Heade
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     _deffee_act(body.device_id, acts, device.get("owner_user_id"))
-    if result == "wrong_pin":
-        raise HTTPException(status_code=400, detail="Wrong PIN")
+    if result in ("wrong_pin", "pin_needed"):
+        raise HTTPException(status_code=400, detail="Wrong PIN" if result == "wrong_pin" else "PIN needed")
     return {"status": "ok"}
 
 

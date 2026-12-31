@@ -58,7 +58,8 @@ def _apply(rec, v, now, acts, ask=so.ask_gemini):
         acts.device["deffee_notice"] = {"at": now, "reasons": v.reasons}
     elif v.level == engine.CHECK_IN:
         wait = engine.check_in_wait(rec["profile"])
-        acts.device["check_in"] = {"active": True, "asked_at": now, "wait_s": wait}
+        acts.device["check_in"] = {"active": True, "asked_at": now, "wait_s": wait,
+                                   "pin": bool(rec["settings"].get("safe"))}   # the app asks for it
         acts.push_owner = {"title": "Are you okay?",
                            "body": "PSARS noticed something unusual. Tap to answer.",
                            "data": {"type": "check_in", "wait_s": str(wait)}}
@@ -197,7 +198,11 @@ def answer(rec, now, reply: str, pin: Optional[str] = None) -> tuple:
     if reply != "fine":
         raise ValueError("reply is fine or help.")
     duress = False
+    ep = rec["state"]["episode"]
+    alerted = bool(ep and ep["level"] == engine.ALERT)
     if st.get("safe"):
+        if not pin:
+            return "pin_needed", acts        # not a wrong guess: the app just has to ask for it
         kind = _check_pin(st, pin)
         if kind == "wrong":
             return "wrong_pin", acts
@@ -206,6 +211,8 @@ def answer(rec, now, reply: str, pin: Optional[str] = None) -> tuple:
     _apply(rec, v, now, acts)
     if v.level == engine.NORMAL:
         acts.device["check_in"] = {"active": False}
+        if alerted:                          # answered late: contacts get "marked safe"
+            acts.device["deffee_panic"] = {"active": False}
         rec["message"] = None
     return "ok", acts                        # same reply for the safe and duress PIN
 
