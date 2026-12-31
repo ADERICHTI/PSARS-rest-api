@@ -1739,7 +1739,6 @@ Alert history: devices/{id}/alerts now has reasons and message for Deffee
 alerts (source "deffee"). Silent ones are in devices/{id}/silent_alerts,
 readable by contacts only: show both lists in the contact's app.
 
-To build: silent alerts in the contacts' alert history.
 
 ================================================================================
 END OF DOCUMENT
