@@ -189,7 +189,8 @@ def _check_pin(st: dict, pin: Optional[str]) -> str:
 
 
 def change_settings(rec, device, now, learning: Optional[bool] = None, safe_pin: Optional[str] = None,
-                    duress_pin: Optional[str] = None, pin: Optional[str] = None) -> tuple:
+                    duress_pin: Optional[str] = None, pin: Optional[str] = None,
+                    consent_version: Optional[str] = None) -> tuple:
     """Once PINs are set, changing them or turning learning off needs the safe PIN (new PINs don't,
     once a forgotten-PIN reset has waited its day). learning=True is the owner's consent. The duress PIN
     looks as if it worked, changes nothing, and alerts contacts silently. Returns (result, Actions);
@@ -230,7 +231,7 @@ def change_settings(rec, device, now, learning: Optional[bool] = None, safe_pin:
         acts.save_profile = True
         acts.device["check_in"] = {"active": False}
     elif learning is True and rec["settings"].get("off"):
-        rec["settings"].update(off=False, agreed_at=now)
+        rec["settings"].update(off=False, agreed_at=now, agreed_to=consent_version)
     acts.device["deffee_settings"] = _shown(rec)
     return "changed", acts
 

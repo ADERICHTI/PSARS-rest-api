@@ -16,6 +16,14 @@ const db = getFirestore();
 // the database's region, and the app's callable client is pinned to it.
 const REGION = "europe-west1";
 
+const TERMII_API_KEY = defineSecret("TERMII_API_KEY");
+// The SMS sender name. Must be a sender ID approved on the Termii workspace -
+// anything else is rejected with SENDER_ID_NOT_APPROVED. Set in
+// Cloud-functions/.env; change it there and redeploy once a PSARS sender ID
+// is approved.
+const TERMII_SENDER_ID = defineString("TERMII_SENDER_ID", { default: "Termii" });
+const TERMII_URL = "https://v4.api.termii.com/api/sms/send";
+
 // Contact linking is keyed on *verified email*, not phone number. A phone
 // number typed at sign-up can't be verified cheaply, and linking on it let
 // anyone who signed up with someone else's number become their linked
@@ -67,9 +75,11 @@ exports.syncFcmTokenToContacts = onDocumentUpdated({ document: "users/{userId}",
 // give them live read access to the device. Otherwise it's stored SMS-only
 // under an auto ID, and backfillContactsOnVerify links it later.
 //
+// Someone newly added is told so (push if linked, otherwise SMS); an edit isn't announced.
+//
 // Request: { deviceId, contactId?, name, phoneNumber, email, permissions? }
 // Response: { contactId, linked }
-exports.linkContactByEmail = onCall({ region: REGION }, async (request) => {
+exports.linkContactByEmail = onCall({ region: REGION, secrets: [TERMII_API_KEY] }, async (request) => {
   const uid = request.auth?.uid;
   if (!uid) throw new HttpsError("unauthenticated", "Sign in first.");
 
@@ -107,7 +117,13 @@ exports.linkContactByEmail = onCall({ region: REGION }, async (request) => {
 
   const contacts = deviceRef.collection("emergency_contacts");
   const targetRef = linkedUid ? contacts.doc(linkedUid) : contactId ? contacts.doc(contactId) : contacts.doc();
+  // The same person as before? Then keep an open emergency and a request to be removed.
+  const olds = await Promise.all([targetRef, ...(contactId ? [contacts.doc(contactId)] : [])].map((r) => r.get()));
+  const old = olds.find((d) => d.exists && d.get("email") === email);
+  const kept = {};
+  for (const key of ["alert", "removal_requested_at"]) if (old?.get(key)) kept[key] = old.get(key);
   const payload = {
+    ...kept,
     name,
     phone_number: phoneNumber,
     email,
@@ -127,6 +143,18 @@ exports.linkContactByEmail = onCall({ region: REGION }, async (request) => {
   if (contactId && contactId !== targetRef.id) batch.delete(contacts.doc(contactId));
   await batch.commit();
 
+  if (!old) {
+    const owner = payload.owner_name;
+    const pushed = await pushTo(fcmToken, {
+      title: "You're an emergency contact",
+      body: `${owner} added you on PSARS. You'll be alerted if they need help. Tap to see more, or to ask to be removed.`,
+      data: { type: "contact_added", device_id: deviceId },
+    });
+    if (!pushed) {
+      await sendSms(TERMII_API_KEY.value(), phoneNumber,
+        `PSARS: ${owner} added you as an emergency contact. You'll get a message if they need help. If you don't want this, ask them to remove you.`);
+    }
+  }
   return { contactId: targetRef.id, linked: !!linkedUid };
 });
 
@@ -282,14 +310,6 @@ exports.backfillContactsOnVerify = onCall({ region: REGION }, async (request) =>
 // switched "Receive alerts" off for them. Every panic is also recorded in
 // devices/{id}/alerts (backend-written; owner and linked contacts can read).
 // ---------------------------------------------------------------------------
-
-const TERMII_API_KEY = defineSecret("TERMII_API_KEY");
-// The SMS sender name. Must be a sender ID approved on the Termii workspace -
-// anything else is rejected with SENDER_ID_NOT_APPROVED. Set in
-// Cloud-functions/.env; change it there and redeploy once a PSARS sender ID
-// is approved.
-const TERMII_SENDER_ID = defineString("TERMII_SENDER_ID", { default: "Termii" });
-const TERMII_URL = "https://v4.api.termii.com/api/sms/send";
 
 function panicState(data) {
   // device_panic is the state main.py holds (a panic ends only on a
@@ -794,4 +814,81 @@ exports.releaseDevice = onCall({ region: REGION }, async (request) => {
   );
   await userRef.set({ device_id: null }, { merge: true });
   return { released: true };
+});
+
+// A linked contact asks the owner to take them off the list, or takes that back. They stay on it,
+// and keep being alerted, until the owner removes them.
+// Request: { deviceId, cancel? }
+exports.requestContactRemoval = onCall({ region: REGION }, async (request) => {
+  const uid = request.auth?.uid;
+  if (!uid) throw new HttpsError("unauthenticated", "Sign in first.");
+  const { deviceId, cancel } = request.data || {};
+  if (!deviceId || typeof deviceId !== "string") throw new HttpsError("invalid-argument", "deviceId is required.");
+  const deviceRef = db.collection("devices").doc(deviceId);
+  const ref = deviceRef.collection("emergency_contacts").doc(uid);
+  const contact = await ref.get();
+  if (!contact.exists) throw new HttpsError("permission-denied", "You aren't a contact on this device.");
+  const asked = !!contact.get("removal_requested_at");
+  if (cancel) {
+    if (asked) await ref.update({ removal_requested_at: FieldValue.delete() });
+    return { requested: false };
+  }
+  if (!asked) {
+    await ref.update({ removal_requested_at: FieldValue.serverTimestamp() });
+    const owner = (await deviceRef.get()).get("owner_user_id");
+    const token = owner ? (await db.collection("users").doc(owner).get()).get("fcm_token") : null;
+    await pushTo(token, {
+      title: "A contact asked to be removed",
+      body: `${contact.get("name")} doesn't want to be your emergency contact any more. Add someone else, then remove them.`,
+      data: { type: "contact_removal" },
+    });
+  }
+  return { requested: true };
+});
+
+// Deletes the caller's account for good. The app signs them in again first. The device must be
+// removed before this, because that is where the Safe PIN is asked for.
+const FRESH_SIGN_IN_S = 5 * 60;
+
+exports.deleteAccount = onCall({ region: REGION }, async (request) => {
+  const uid = request.auth?.uid;
+  if (!uid) throw new HttpsError("unauthenticated", "Sign in first.");
+  if (Date.now() / 1000 - (request.auth.token.auth_time || 0) > FRESH_SIGN_IN_S) {
+    throw new HttpsError("failed-precondition", "Sign in again first.", { reason: "requires-recent-login" });
+  }
+  const userRef = db.collection("users").doc(uid);
+  const [user, owned] = await Promise.all([
+    userRef.get(),
+    db.collection("devices").where("owner_user_id", "==", uid).limit(1).get(),
+  ]);
+  if (!owned.empty) {
+    if (user.get("device_id")) {
+      throw new HttpsError("failed-precondition", "Remove your device first.", { reason: "has-device" });
+    }
+    // "Removed" with the Danger PIN (releaseDevice): the alert is still on. It looks deleted, but
+    // everything stays, and the owner finds it when they sign in again.
+    return { deleted: true };
+  }
+
+  // People who chose this person as their contact keep the name and number they typed (SMS only),
+  // and are told, so they aren't left counting on app alerts that no longer arrive.
+  const linked = await db.collectionGroup("emergency_contacts").where("user_id", "==", uid).get();
+  for (const doc of linked.docs) {
+    const deviceRef = doc.ref.parent.parent;
+    const batch = db.batch();
+    batch.set(doc.ref.parent.doc(), { ...doc.data(), user_id: null, fcm_token: null });
+    batch.delete(doc.ref);
+    await batch.commit();
+    const owner = (await deviceRef.get()).get("owner_user_id");
+    const token = owner ? (await db.collection("users").doc(owner).get()).get("fcm_token") : null;
+    await pushTo(token, {
+      title: "A contact left PSARS",
+      body: `${doc.get("name")} deleted their PSARS account, so they won't get app alerts from you. Check your contacts.`,
+      data: { type: "contact_left" },
+    });
+  }
+  await userRef.delete();
+  await getAuth().deleteUser(uid);
+  logger.info("Account deleted", { contactOf: linked.size });
+  return { deleted: true };
 });

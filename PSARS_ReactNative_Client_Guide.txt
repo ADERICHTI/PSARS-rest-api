@@ -1743,3 +1743,9 @@ readable by contacts only: show both lists in the contact's app.
 ================================================================================
 END OF DOCUMENT
 ================================================================================
+
+CONTACTS AND ACCOUNT (Cloud Functions, europe-west1)
+- linkContactByEmail: a newly added contact is told (push, or SMS without the app). Edits are silent.
+- requestContactRemoval({ deviceId, cancel? }): called by the contact. Sets removal_requested_at on their record; the owner removes them.
+- deleteAccount(): needs a sign-in from the last 5 minutes (reason requires-recent-login) and no device (reason has-device).
+- POST /api/v1/deffee/settings also takes consent_version with learning: true.

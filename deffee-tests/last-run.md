@@ -1,6 +1,6 @@
 # Deffee: last test run
 
-2026-12-28 00:05, 45 of 45 passed, Gemini not called. Made-up people, not real data.
+2026-12-31 15:29, 45 of 45 passed, Gemini not called. Made-up people, not real data.
 
 
 ## Stays quiet
@@ -62,7 +62,7 @@
 
 | | Test | Result |
 |---|---|---|
-| PASS | Checking one ping: under 1 ms, 99 times in 100 | typical 0.045 ms, 99% under 0.233 ms |
+| PASS | Checking one ping: under 1 ms, 99 times in 100 | typical 0.029 ms, 99% under 0.144 ms |
 | PASS | Learned profile stays under 100 KB | largest 39 KB |
 | PASS | Short-term memory stays under 10 KB | largest 1.8 KB |
 | PASS | Profile saved about once an hour, not every ping | 168 saves for 20160 pings |

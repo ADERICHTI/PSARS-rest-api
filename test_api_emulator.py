@@ -82,5 +82,16 @@ ok = post("/api/v1/device/release", pin="2468")
 check("the safe one allows it", ok[0] == 200 and note()["forced"] is False, note())
 check("the duress one looks the same, and doesn't", post("/api/v1/device/release", pin="1357") == ok and note()["forced"]
       and doc()["deffee_panic"]["silent"], note())
+# Consent, and how long locations are kept
+u2 = main.db.collection("devices").document("u2")
+u2.set({"owner_user_id": "owner"})
+post("/api/v1/deffee/settings", device_id="u2", learning=True, consent_version="2026-12")
+kept = [d.to_dict() for d in u2.collection("deffee").stream()]
+check("consent is saved with its date and wording", any("2026-12" in str(k) and "agreed_at" in str(k) for k in kept), kept)
+main.apply_ping(main.db.transaction(), u2, main.TelemetryData(device_id="u2", latitude=7.4, longitude=3.9), main.datetime.now(main.timezone.utc))
+[place] = [d.to_dict() for d in u2.collection("locations").stream()]
+days = (place["expires_at"].timestamp() - time.time()) / 86400
+check("a saved location expires after 90 days", 89.9 < days < 90.1, days)
+check("the live location has no expiry", "expires_at" not in u2.get().to_dict()["latest_location"])
 print("failed:", failed)
 sys.exit(bool(failed))

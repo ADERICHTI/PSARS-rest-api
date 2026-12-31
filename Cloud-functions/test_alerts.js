@@ -133,6 +133,47 @@ async function readAs(uid, path) {
   const gone = await release();
   check("safe PIN: really removed", gone.released === true && (await ref.get()).get("owner_user_id") === null && (await docs(ref, "deffee")).length === 0, gone);
 
+  // Contacts are told they were added, and can ask to be removed
+  const auth = require("firebase-admin/auth").getAuth();
+  auth.getUserByEmail = async (email) => {
+    if (email === "bola@x.com") return { uid: "contact", emailVerified: true };
+    throw Object.assign(new Error("none"), { code: "auth/user-not-found" });
+  };
+  const deleted = [];
+  auth.deleteUser = async (u) => deleted.push(u);
+  ref = await unit("people");
+  await ref.collection("emergency_contacts").doc("contact").delete();
+  await db.collection("users").doc("contact").set({ full_name: "Bola", fcm_token: "tok-contact" });
+  const add = (data) => fns.linkContactByEmail.run({ auth: { uid: "owner", token: {} }, data: { deviceId: "people", name: "Bola", phoneNumber: "2348010000000", email: "bola@x.com", ...data } });
+  pushes.length = sms.length = 0;
+  await add({});
+  check("added: a linked contact gets a push, no SMS", pushes.length === 1 && pushes[0].data.type === "contact_added" && sms.length === 0, { pushes, sms });
+  await add({ name: "Tayo", email: "tayo@x.com" });
+  check("added: someone without the app gets an SMS", pushes.length === 1 && sms.length === 1 && sms[0].sms.includes("Ada added you"), sms);
+  const ask = (uid, cancel) => fns.requestContactRemoval.run({ auth: { uid, token: {} }, data: { deviceId: "people", cancel } }).catch((e) => e.code);
+  const mine = async () => (await ref.collection("emergency_contacts").doc("contact").get()).data();
+  await ask("contact"); await ask("contact");
+  check("removal request: saved, owner told once", !!(await mine()).removal_requested_at && ownerPushes() === 1, pushes);
+  await ref.collection("emergency_contacts").doc("contact").update({ alert: { active: true } });
+  await add({ contactId: "contact", name: "Bola B" });
+  check("editing a contact: no new notice, keeps the alert and the request", (await mine()).name === "Bola B" && (await mine()).alert.active && !!(await mine()).removal_requested_at && pushes.length === 2, await mine());
+  await ask("contact", true);
+  check("removal request: can be taken back", !(await mine()).removal_requested_at);
+  check("removal request: only a contact can ask", (await ask("stranger")) === "permission-denied");
+
+  // Deleting an account
+  const now = Date.now() / 1000;
+  const del = (uid, auth_time = now) => fns.deleteAccount.run({ auth: { uid, token: { auth_time } }, data: {} }).catch((e) => e.details?.reason);
+  check("delete: needs a fresh sign-in", (await del("contact", now - 600)) === "requires-recent-login");
+  check("delete: the device goes first", (await del("owner")) === "has-device");
+  await db.collection("users").doc("owner").update({ device_id: null }); // "removed" with the Danger PIN
+  check("delete after a forced removal: looks done, deletes nothing", (await del("owner")).deleted === true && deleted.length === 0 && (await db.collection("users").doc("owner").get()).exists);
+  pushes.length = 0;
+  await del("contact");
+  const left = await docs(ref, "emergency_contacts");
+  check("delete: account and profile gone", deleted[0] === "contact" && !(await db.collection("users").doc("contact").get()).exists, deleted);
+  check("delete: the owner keeps an SMS-only contact and is told", left.length === 2 && left.every((c) => c.user_id === null && c.fcm_token === null) && ownerPushes() >= 1, left);
+
   console.log(failed ? `${failed} FAILED` : "ALL PASSED");
   process.exit(failed ? 1 : 0);
 })().catch((e) => { console.error(e); process.exit(1); });

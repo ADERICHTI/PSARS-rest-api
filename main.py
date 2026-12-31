@@ -10,7 +10,7 @@ from dotenv import load_dotenv
 from firebase_admin import auth as fb_auth, credentials, firestore, messaging
 from google.cloud.firestore_v1.base_query import FieldFilter
 from fastapi import FastAPI, Header, HTTPException, status
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from typing import Optional
 
 import deffee_link
@@ -42,6 +42,10 @@ db = firestore.client()
 app = FastAPI(title="PSARS Backend API")
 
 # 2. Define Request Schema (Matches what ESP32 POSTs)
+# How long the location history is kept. The privacy policy says the same.
+LOCATION_KEPT_FOR = timedelta(days=90)
+
+
 class TelemetryData(BaseModel):
     device_id: str
     latitude: float
@@ -128,6 +132,8 @@ def apply_ping(transaction, device_ref, data: TelemetryData, now: datetime):
         "press_id": data.press_id,
         "timestamp": firestore.SERVER_TIMESTAMP,
     }
+    # Firestore deletes each history record by itself once this passes (TTL, firestore.indexes.json).
+    history = {**location, "expires_at": datetime.now(timezone.utc) + LOCATION_KEPT_FOR}
     device_panic = {"active": outcome.active, "press_id": outcome.press_id}
     if outcome.started:
         device_panic["started_at"] = firestore.SERVER_TIMESTAMP
@@ -142,7 +148,7 @@ def apply_ping(transaction, device_ref, data: TelemetryData, now: datetime):
         updates["signal_lost"] = firestore.DELETE_FIELD
 
     transaction.set(device_ref, updates, merge=True)
-    transaction.set(device_ref.collection("locations").document(), location)
+    transaction.set(device_ref.collection("locations").document(), history)
     return outcome, device, jump
 
 
@@ -302,6 +308,7 @@ class DeffeeSettings(BaseModel):
     safe_pin: Optional[str] = None   # set both together
     duress_pin: Optional[str] = None
     pin: Optional[str] = None        # the current safe PIN, once PINs are set
+    consent_version: Optional[str] = Field(None, max_length=20)  # which consent wording they agreed to
 
 
 @app.post("/api/v1/deffee/settings")
@@ -310,7 +317,7 @@ async def deffee_settings(body: DeffeeSettings, authorization: Optional[str] = H
     now = datetime.now(timezone.utc).timestamp()
     try:
         result, acts = _deffee_step(db.transaction(), body.device_id, lambda rec: deffee_link.change_settings(
-            rec, device, now, body.learning, body.safe_pin, body.duress_pin, body.pin))
+            rec, device, now, body.learning, body.safe_pin, body.duress_pin, body.pin, body.consent_version))
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     _deffee_act(body.device_id, acts, device.get("owner_user_id"))
