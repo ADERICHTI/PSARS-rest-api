@@ -231,14 +231,17 @@ def run_deffee(data: TelemetryData, device: dict, panic_now: bool):
         log.exception(json.dumps({"event": "deffee_failed", "device_id": data.device_id}))
 
 
-def _owned_device(device_id: str, authorization: Optional[str]) -> dict:
+def _owned_device(device_id: str, authorization: Optional[str], just_signed_in: bool = False) -> dict:
     """The device, if the caller (Firebase ID token) is its owner."""
     if not authorization or not authorization.startswith("Bearer "):
         raise HTTPException(status_code=401, detail="Sign in first")
     try:
-        uid = fb_auth.verify_id_token(authorization.removeprefix("Bearer ").strip())["uid"]
+        token = fb_auth.verify_id_token(authorization.removeprefix("Bearer ").strip())
     except Exception:
         raise HTTPException(status_code=401, detail="Sign in again")
+    uid = token["uid"]
+    if just_signed_in and datetime.now(timezone.utc).timestamp() - token.get("auth_time", 0) > 300:
+        raise HTTPException(status_code=403, detail="Confirm it's you")
     snap = db.collection("devices").document(device_id).get()
     if not snap.exists or snap.get("owner_user_id") != uid:
         raise HTTPException(status_code=403, detail="Only the owner can do this")
@@ -311,11 +314,50 @@ async def deffee_settings(body: DeffeeSettings, authorization: Optional[str] = H
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     _deffee_act(body.device_id, acts, device.get("owner_user_id"))
+    return _settings_reply(result)
+
+
+def _settings_reply(result: str) -> dict:
     refused = {"pin_needed": (400, "PIN needed"), "wrong_pin": (400, "Wrong PIN"),
                "busy": (409, "Finish the open check-in or alert first")}.get(result)
     if refused:
         raise HTTPException(status_code=refused[0], detail=refused[1])
     return {"status": "ok"}          # the same for the duress PIN
+
+
+class PinReset(BaseModel):
+    device_id: str
+    cancel: bool = False
+
+
+@app.post("/api/v1/deffee/pins/reset")
+async def reset_pins(body: PinReset, authorization: Optional[str] = Header(None)):
+    """Forgotten safe PIN: needs a sign-in from the last 5 minutes, tells the contacts, waits a day."""
+    device = _owned_device(body.device_id, authorization, just_signed_in=not body.cancel)
+    now = datetime.now(timezone.utc).timestamp()
+    result, acts = _deffee_step(db.transaction(), body.device_id,
+                                lambda rec: deffee_link.reset_pins(rec, device, now, body.cancel))
+    _deffee_act(body.device_id, acts, device.get("owner_user_id"))
+    return _settings_reply(result)
+
+
+class ReleaseDevice(BaseModel):
+    device_id: str
+    pin: Optional[str] = None        # the safe PIN, once PINs are set
+
+
+@app.post("/api/v1/device/release")
+async def allow_release(body: ReleaseDevice, authorization: Optional[str] = Header(None)):
+    """Checks the PIN before the app calls the releaseDevice Cloud Function, which does the removing.
+    The note it leaves is backend-only: with the duress PIN the function only pretends."""
+    device = _owned_device(body.device_id, authorization)
+    now = datetime.now(timezone.utc).timestamp()
+    result, acts = _deffee_step(db.transaction(), body.device_id,
+                                lambda rec: deffee_link.allow_release(rec, device, now, body.pin))
+    _deffee_act(body.device_id, acts, device.get("owner_user_id"))
+    if result in ("changed", "ok"):
+        db.document(f"devices/{body.device_id}/deffee/release").set({"forced": result == "ok", "until": now + 300})
+    return _settings_reply(result)
 
 
 @app.post("/internal/deffee/tick")

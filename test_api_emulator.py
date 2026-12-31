@@ -3,6 +3,7 @@
 """
 import os
 import sys
+import time
 
 assert os.environ.get("FIRESTORE_EMULATOR_HOST"), "Run this through the Firestore emulator."
 os.environ.setdefault("GOOGLE_CLOUD_PROJECT", "demo-psars")
@@ -20,7 +21,8 @@ import main
 from fastapi.testclient import TestClient
 
 assert main.db is emulator
-main.fb_auth.verify_id_token = lambda token: {"uid": token}
+signed_in = time.time()
+main.fb_auth.verify_id_token = lambda token: {"uid": token, "auth_time": signed_in}
 api = TestClient(main.app)
 failed = 0
 
@@ -63,5 +65,22 @@ check("a forced PIN change looks done", post("/api/v1/deffee/settings", safe_pin
 ref.set({"deffee_panic": {"active": False}}, merge=True)
 check("but the old safe PIN still stands", post("/api/v1/deffee/settings", learning=True)[0] == 200
       and post("/api/v1/panic/cancel", pin="1111")[0] == 400 and post("/api/v1/panic/cancel", pin="2468")[0] == 200)
+
+# Forgotten safe PIN, and removing the unit
+signed_in = time.time() - 900
+check("a reset needs a fresh sign-in", post("/api/v1/deffee/pins/reset") == (403, {"detail": "Confirm it's you"}))
+signed_in = time.time()
+check("then it starts, and contacts will be told", post("/api/v1/deffee/pins/reset")[0] == 200 and doc()["pin_reset_at"]
+      and doc()["deffee_settings"]["reset"]["from"] > time.time() + 86000, doc())
+check("new PINs still wait", post("/api/v1/deffee/settings", safe_pin="1111", duress_pin="2222")[0] == 400)
+signed_in = 0
+check("cancelling needs no fresh sign-in", post("/api/v1/deffee/pins/reset", cancel=True)[0] == 200
+      and doc()["deffee_settings"]["reset"] is None, doc())
+note = lambda: ref.collection("deffee").document("release").get().to_dict()
+check("removing needs the PIN", post("/api/v1/device/release") == (400, {"detail": "PIN needed"}) and note() is None)
+ok = post("/api/v1/device/release", pin="2468")
+check("the safe one allows it", ok[0] == 200 and note()["forced"] is False, note())
+check("the duress one looks the same, and doesn't", post("/api/v1/device/release", pin="1357") == ok and note()["forced"]
+      and doc()["deffee_panic"]["silent"], note())
 print("failed:", failed)
 sys.exit(bool(failed))

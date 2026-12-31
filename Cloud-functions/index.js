@@ -451,6 +451,14 @@ exports.dispatchPanicAlerts = onDocumentUpdated(
     const coords = panicCoords(after);
     const mapLink = mapUrl(coords);
 
+    // Forgotten Safe PIN: the contacts are told, so a thief can't quietly take over (deffee_link.reset_pins).
+    if (after.pin_reset_at && after.pin_reset_at !== before.pin_reset_at) {
+      const from = after.deffee_settings?.reset?.from;
+      const when = from ? ` New PINs can be set after ${clockTime(new Date(from * 1000))} tomorrow.` : "";
+      const text = `${name} asked to reset their PSARS Safe PIN.${when} If you're not sure it was them, call them.`;
+      await notifyContacts(deviceId, { title: "PSARS: Safe PIN reset", body: text, sms: `PSARS: ${text}`, data: { type: "pin_reset" } });
+    }
+
     if (was.any === now.any) {
       // Already alerting, and now the duress PIN was used. The owner's history shows it as over;
       // the real record moves to silent_alerts, and contacts are told.
@@ -650,6 +658,16 @@ exports.resolvePanic = onCall({ region: REGION }, async (request) => {
     const deffee = device.get("deffee_panic");
     const endDeffee = state.deffee && !(deffee.silent && role === "owner");
     if (!state.device && !state.app && !endDeffee) return true;
+    // They were forced to "remove" the unit (releaseDevice only pretended): give it back.
+    const releaseRef = deviceRef.collection("deffee").doc("release");
+    const ownerRef = db.collection("users").doc(device.get("owner_user_id"));
+    if (endDeffee && deffee.silent) {
+      const [release, owner] = await Promise.all([tx.get(releaseRef), tx.get(ownerRef)]);
+      if (release.get("forced")) {
+        if (!owner.get("device_id")) tx.set(ownerRef, { device_id: deviceId }, { merge: true });
+        tx.delete(releaseRef);
+      }
+    }
     const updates = {
       last_resolution: { by: role, uid, name, at: FieldValue.serverTimestamp() },
     };
@@ -729,6 +747,20 @@ exports.releaseDevice = onCall({ region: REGION }, async (request) => {
     return { released: false };
   }
 
+  // With PINs set, the API checks the PIN first (/api/v1/device/release) and leaves this note.
+  if (device.get("deffee_settings.pins")) {
+    const allowed = await deviceRef.collection("deffee").doc("release").get();
+    if (!allowed.exists || allowed.get("until") < Date.now() / 1000) {
+      throw new HttpsError("failed-precondition", "Enter your PIN.", { reason: "pin-needed" });
+    }
+    // Danger PIN: it looks removed, but the unit, its contacts and the silent alert all stay.
+    // resolvePanic gives it back once a contact ends the alert.
+    if (allowed.get("forced")) {
+      await userRef.set({ device_id: null }, { merge: true });
+      return { released: true };
+    }
+  }
+
   // Removing the unit deletes the contacts, so it would silence an emergency. The message is the
   // same for a silent one and gives nothing away.
   if (panicState(device.data()).any || device.get("check_in.active")) {
@@ -749,6 +781,7 @@ exports.releaseDevice = onCall({ region: REGION }, async (request) => {
       check_in: FieldValue.delete(),
       deffee_notice: FieldValue.delete(),
       deffee_settings: FieldValue.delete(),
+      pin_reset_at: FieldValue.delete(),
       stand_down: FieldValue.delete(),
       alert_acks: FieldValue.delete(),
       signal_lost: FieldValue.delete(),

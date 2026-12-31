@@ -1717,14 +1717,29 @@ Endpoints (Cloud Run, Authorization: Bearer <Firebase ID token>, owner only):
        using the resolvePanic Cloud Function; it refuses the owner
        ("pin-needed") once PINs are set.
 
-  deffee_settings on the device doc: {pins, learning} - what to show on the
-       settings screen. pins true = ask for a PIN.
+  POST /api/v1/deffee/pins/reset  {device_id, cancel?}
+       Forgotten safe PIN. Needs a sign-in from the last 5 minutes (403
+       "Confirm it's you": re-authenticate, then getIdToken(true)). Contacts
+       are told; 24 hours later /deffee/settings accepts new PINs without
+       pin, for 3 days. cancel:true keeps the old PINs and needs neither.
+
+  POST /api/v1/device/release   {device_id, pin?}
+       Once PINs are set, call this right before the releaseDevice Cloud
+       Function, which refuses ("pin-needed") without it. The duress PIN
+       returns ok and releaseDevice only pretends: contacts are alerted, and
+       the unit comes back to the account when one of them ends the alert.
+
+  deffee_settings on the device doc: {pins, learning, days, days_needed,
+       reset} - what to show on the settings screens. pins true = ask for a
+       PIN. Learning: day days+1 of days_needed. reset: {from, until} in
+       epoch seconds, or null.
+       Deffee is OFF until learning:true is sent (the owner's consent).
 
 Alert history: devices/{id}/alerts now has reasons and message for Deffee
 alerts (source "deffee"). Silent ones are in devices/{id}/silent_alerts,
 readable by contacts only: show both lists in the contact's app.
 
-To build: a learning on/off switch with the consent text, "Learning: day N of 14", and hiding silent alerts.
+To build: silent alerts in the contacts' alert history.
 
 ================================================================================
 END OF DOCUMENT

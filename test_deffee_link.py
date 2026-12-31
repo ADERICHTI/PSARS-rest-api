@@ -41,6 +41,7 @@ TAKEN = [(23, (0, 0), (600, 0), 1.3), (23 + 600 / 1.3 / 3600, (600, 0), (-14000,
 
 def trained():
     rec, dev = dl.new_record(), {"owner_user_id": "u1"}
+    dl.change_settings(rec, dev, 1.0, learning=True)
     for d in range(20600, 20628):
         for p in day_pings(d, ROUTINE):
             dl.on_ping(rec, dev, p, gemini)
@@ -52,7 +53,7 @@ BASE = trained()
 
 def run(rec, pings, device=None):
     """All actions, in order, with the device doc kept up to date as main.py would."""
-    device = device if device is not None else {"owner_user_id": "u1"}
+    device = {"deffee_settings": dl._shown(rec), **(device if device is not None else {"owner_user_id": "u1"})}
     out = []
     for p in pings:
         acts = dl.on_ping(rec, device, p, gemini)
@@ -264,19 +265,98 @@ class Link(unittest.TestCase):
         dl.set_pins(self.rec, "2468", "1357")
         device = {"owner_user_id": "u"}
         result, forced = dl.change_settings(self.rec, device, 1000, learning=False, pin="1357")
-        self.assertEqual((result, forced.device["deffee_settings"]), ("ok", {"pins": True, "learning": False}))
+        shown = forced.device["deffee_settings"]
+        self.assertEqual((result, shown["pins"], shown["learning"], shown["days"]), ("ok", True, False, 0))
         self.assertFalse(self.rec["settings"]["off"])
         self.assertEqual(dl.change_settings(self.rec, device | forced.device, 1001, safe_pin="1111",
                                             duress_pin="2222", pin="9999")[0], "ok")
         device["deffee_panic"] = {"active": False}
         acts = dl.Actions()
         dl._resolved(self.rec, device, acts)
-        self.assertEqual(acts.device["deffee_settings"], {"pins": True, "learning": True})
+        shown = acts.device["deffee_settings"]
+        self.assertEqual((shown["pins"], shown["learning"], shown["days"]), (True, True, 14))
+
+    def test_off_until_the_owner_agrees(self):
+        rec, dev = dl.new_record(), {"owner_user_id": "u1"}
+        self.assertEqual(dl.on_ping(rec, dev, self.pings[0], gemini).device, {})
+        self.assertEqual(rec["state"]["recent"], [])
+        _, acts = dl.change_settings(rec, dev, 5.0, learning=True)
+        self.assertTrue(acts.device["deffee_settings"]["learning"])
+        self.assertEqual(rec["settings"]["agreed_at"], 5.0)
+
+    def test_learning_days_are_published_once_a_day(self):
+        rec, dev = dl.new_record(), {"owner_user_id": "u1"}
+        dev.update(dl.change_settings(rec, dev, 1.0, learning=True)[1].device)
+        days = []
+        for d in range(20600, 20604):
+            for p in day_pings(d, ROUTINE):
+                acts = dl.on_ping(rec, dev, p, gemini)
+                dev.update(acts.device)
+                days += [acts.device["deffee_settings"]["days"]] if acts.device else []
+        self.assertEqual(days, [1, 2, 3])
+
+    def test_forced_off_then_on_looks_like_a_fresh_start(self):
+        dl.set_pins(self.rec, "2468", "1357")
+        dev = {"owner_user_id": "u"}
+        dev.update(dl.change_settings(self.rec, dev, 1000, learning=False, pin="1357")[1].device)
+        self.assertNotIn("deffee_settings", dl.on_ping(self.rec, dev, self.pings[0], gemini).device)
+        shown = dl.change_settings(self.rec, dev, 1001, learning=True)[1].device["deffee_settings"]
+        self.assertEqual((shown["learning"], shown["days"], self.rec["profile"]["days"] >= 14), (True, 0, True))
+
+    def test_forgotten_pin_waits_a_day(self):
+        dl.set_pins(self.rec, "2468", "1357")
+        dev, day = {"owner_user_id": "u"}, 86400
+        new = dict(safe_pin="1111", duress_pin="2222")
+        result, acts = dl.reset_pins(self.rec, dev, 1000)
+        self.assertEqual((result, acts.device["pin_reset_at"]), ("changed", 1000))
+        self.assertEqual(acts.device["deffee_settings"]["reset"], {"from": 1000 + day, "until": 1000 + 4 * day})
+        self.assertNotIn("pin_reset_at", dl.reset_pins(self.rec, dev, 2000)[1].device)     # asked twice: told once
+        self.assertEqual(dl.change_settings(self.rec, dev, 999 + day, **new)[0], "pin_needed")
+        late = copy.deepcopy(self.rec)
+        self.assertEqual(dl.change_settings(late, dev, 1000 + 4 * day, **new)[0], "pin_needed")
+        self.assertEqual(dl.change_settings(self.rec, dev, 1000 + day, learning=False)[0], "pin_needed")
+        self.assertEqual(dl.change_settings(copy.deepcopy(self.rec), self.panicking(), 1000 + day, **new)[0], "busy")
+        result, acts = dl.change_settings(self.rec, dev, 1000 + day, **new)
+        self.assertEqual((result, acts.device["deffee_settings"]["reset"]), ("changed", None))
+        self.assertEqual(dl.change_settings(self.rec, dev, 1001 + day, **new)[0], "pin_needed")   # used once
+        self.assertEqual(dl.allow_release(self.rec, dev, 1002 + day, "1111")[0], "changed")
+
+    def test_reset_can_be_cancelled_and_waits_for_an_emergency(self):
+        dl.set_pins(self.rec, "2468", "1357")
+        self.assertEqual(dl.reset_pins(self.rec, self.panicking(), 1000)[0], "busy")
+        dl.reset_pins(self.rec, {}, 1000)
+        self.assertIsNone(dl.reset_pins(self.rec, {}, 1001, cancel=True)[1].device["deffee_settings"]["reset"])
+        self.assertEqual(dl.change_settings(self.rec, {}, 90000, safe_pin="1111", duress_pin="2222")[0], "pin_needed")
+
+    def test_forced_reset_is_only_shown(self):
+        dl.set_pins(self.rec, "2468", "1357")
+        dev = {"owner_user_id": "u"}
+        dev.update(dl.change_settings(self.rec, dev, 1000, learning=False, pin="1357")[1].device)
+        result, acts = dl.reset_pins(self.rec, dev, 1001)
+        self.assertEqual((result, acts.device["deffee_settings"]["reset"]["from"]), ("ok", 87401))
+        self.assertNotIn("pin_reset_at", acts.device)
+        dev.update(acts.device)
+        old = self.rec["settings"]["safe"]
+        self.assertEqual(dl.change_settings(self.rec, dev, 90000, safe_pin="1111", duress_pin="2222")[0], "ok")
+        self.assertEqual((self.rec["settings"]["safe"], self.rec["settings"].get("reset")), (old, None))
+
+    def test_removing_the_unit_needs_the_safe_pin(self):
+        dev = {"owner_user_id": "u"}
+        self.assertEqual(dl.allow_release(self.rec, dev, 1000)[0], "changed")
+        dl.set_pins(self.rec, "2468", "1357")
+        self.assertEqual([dl.allow_release(self.rec, d, 1000, p)[0] for d, p in
+                          ((dev, None), (dev, "0000"), (self.panicking(), "2468"), (dev, "2468"))],
+                         ["pin_needed", "wrong_pin", "busy", "changed"])
+        result, acts = dl.allow_release(self.rec, dev, 1000, "1357")
+        self.assertEqual((result, acts.device["deffee_panic"]["silent"]), ("ok", True))
+        dev.update(acts.device)
+        self.assertEqual(dl.allow_release(self.rec, dev, 1001, "2468")[0], "ok")      # still being forced
 
     def test_first_pins_wait_until_a_panic_is_over(self):
         self.assertEqual(dl.change_settings(self.rec, self.panicking(), 1000, safe_pin="1111", duress_pin="2222")[0], "busy")
         result, acts = dl.change_settings(self.rec, {}, 1000, safe_pin="1111", duress_pin="2222")
-        self.assertEqual((result, acts.device["deffee_settings"]), ("changed", {"pins": True, "learning": True}))
+        self.assertEqual((result, acts.device["deffee_settings"]), ("changed", dl._shown(self.rec)))
+        self.assertTrue(acts.device["deffee_settings"]["pins"])
 
     def test_saved_record_round_trips(self):
         class Doc:

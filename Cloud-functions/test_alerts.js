@@ -108,6 +108,31 @@ async function readAs(uid, path) {
   await call("resolvePanic", "contact", "pins");
   check("PINs set: a contact can still end it", (await ref.get()).get("deffee_panic.active") === false);
 
+  // Forgotten Safe PIN: contacts are told once
+  sms.length = 0;
+  const reset = { from: Date.now() / 1000 + 86400, until: Date.now() / 1000 + 4 * 86400 };
+  await write(ref, { pin_reset_at: 1000, "deffee_settings.reset": reset });
+  await write(ref, { nickname: "x" });
+  check("PIN reset: contacts are told once", sms.length === 1 && sms[0].sms.includes("reset their PSARS Safe PIN") && sms[0].sms.includes("tomorrow"), sms);
+
+  // Removing a unit that has PINs
+  const release = () => fns.releaseDevice.run({ auth: { uid: "owner" }, data: {} }).catch((e) => e.details?.reason);
+  const allow = (forced, s = 300) => ref.collection("deffee").doc("release").set({ forced, until: Date.now() / 1000 + s });
+  const pointer = async () => (await db.collection("users").doc("owner").get()).get("device_id");
+  check("PINs set: no removal without the PIN", (await release()) === "pin-needed");
+  await allow(false, -1);
+  check("PINs set: an old go-ahead has expired", (await release()) === "pin-needed");
+  await write(ref, alertOf(true, "Danger PIN used."));
+  await allow(true);
+  const faked = await release();
+  check("danger PIN: looks removed", faked.released === true && (await pointer()) === null, faked);
+  check("danger PIN: the unit, contacts and alert stay", (await ref.get()).get("owner_user_id") === "owner" && (await docs(ref, "emergency_contacts")).length === 1 && (await ref.get()).get("deffee_panic.active"));
+  await call("resolvePanic", "contact", "pins");
+  check("danger PIN: the owner gets the unit back", (await pointer()) === "pins");
+  await allow(false);
+  const gone = await release();
+  check("safe PIN: really removed", gone.released === true && (await ref.get()).get("owner_user_id") === null && (await docs(ref, "deffee")).length === 0, gone);
+
   console.log(failed ? `${failed} FAILED` : "ALL PASSED");
   process.exit(failed ? 1 : 0);
 })().catch((e) => { console.error(e); process.exit(1); });

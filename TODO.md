@@ -20,9 +20,12 @@ Pattern: the unit never listens. The ping reply says something is waiting; the u
 - [ ] Release acknowledge / resolve buttons (written, uncommitted).
 - [x] "Are you okay?" screen (`p-sars/src/app/are-you-okay.tsx`, 2026-12-31; preview `psars-app-demo`, port 8087). Needs the API redeployed (check_in.pin, late "fine"), then a try on a real phone.
 - [x] PIN setup (`p-sars/src/app/pin-setup.tsx`) and a PIN on "I'm Safe" (2026-12-31). Deploy the API and `resolvePanic` + `releaseDevice` together, before any app build.
-- [ ] Forgotten Safe PIN: no way back yet (owner to decide how).
-- [ ] Removing the unit should need the Safe PIN too.
-- [ ] Deffee: learning switch + consent (needs the safe PIN), "day N of 14", contacts' history reads `silent_alerts` too (RN guide section 17).
+- [x] Forgotten Safe PIN (`pin-reset.tsx`): sign in again, contacts told, 24 h wait (2026-12-31).
+- [x] Removing the unit needs the Safe PIN (`pin-check.tsx`).
+- [x] Deffee switch + consent + "day N of 14" (`deffee.tsx`). Deffee is now off until the owner agrees. Deploy the API with `releaseDevice`, `resolvePanic`, `dispatchPanicAlerts`.
+- [ ] Privacy policy: name Google (Vertex AI) as the company that processes the alert facts. The app itself only says "Deffee".
+- [ ] Offer Deffee and the PINs at the end of pairing (with the consent step), so people find them.
+- [ ] Contacts' history reads `silent_alerts` too, with reasons (RN guide section 17).
 
 ## Tests
 - `python test_deffee_link.py`, `python test_panic_logic.py`
